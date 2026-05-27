@@ -173,6 +173,10 @@ func TestResolveAndShip_UploadsAndPersists(t *testing.T) {
 		"rev-parse HEAD":                             "0123456789abcdef0123456789abcdef01234567",
 		"rev-parse --show-superproject-working-tree": "",
 	}})
+	// The path-safety guard added in git.go rejects /tmp by default; this
+	// test uses a t.TempDir() under /tmp and would otherwise be skipped
+	// by safeToProbe before probeGit ever calls the fake git runner.
+	allowTempDirs(t)
 	dir := t.TempDir()
 	r.resolveAndShip(context.Background(), dir)
 

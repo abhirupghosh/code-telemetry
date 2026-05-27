@@ -2,8 +2,11 @@ package cwdresolver
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +42,18 @@ func hasGit(t *testing.T) bool {
 	return err == nil
 }
 
+// allowTempDirs swaps unsafePathPrefixes to an empty list for the duration of
+// the test. t.TempDir() on Linux returns paths under /tmp, which the
+// production safeToProbe guard rejects. Tests that drive probeGit against
+// a known-good temp dir use this to bypass the deny-list. Tests that
+// exercise the deny-list itself (TestProbeGit_RejectsTmp) do NOT call it.
+func allowTempDirs(t *testing.T) {
+	t.Helper()
+	orig := unsafePathPrefixes
+	unsafePathPrefixes = nil
+	t.Cleanup(func() { unsafePathPrefixes = orig })
+}
+
 func gitInit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	full := append([]string{"-C", dir}, args...)
@@ -57,6 +72,7 @@ func TestProbeGit_RegularRepo(t *testing.T) {
 	if !hasGit(t) {
 		t.Skip("git not installed")
 	}
+	allowTempDirs(t)
 	dir := t.TempDir()
 	gitInit(t, dir, "init", "-b", "main")
 	gitInit(t, dir, "remote", "add", "origin", "git@github.com:abhirupghosh/pepper.git")
@@ -89,6 +105,7 @@ func TestProbeGit_NonGitDir(t *testing.T) {
 	if !hasGit(t) {
 		t.Skip("git not installed")
 	}
+	allowTempDirs(t)
 	dir := t.TempDir()
 	entry := CwdContextEntry{Cwd: dir}
 	probeGit(context.Background(), realGit{}, 5*time.Second, dir, &entry)
@@ -101,6 +118,7 @@ func TestProbeGit_NoRemote(t *testing.T) {
 	if !hasGit(t) {
 		t.Skip("git not installed")
 	}
+	allowTempDirs(t)
 	dir := t.TempDir()
 	gitInit(t, dir, "init", "-b", "main")
 	gitInit(t, dir, "commit", "--allow-empty", "-m", "init")
@@ -118,6 +136,7 @@ func TestProbeGit_Worktree(t *testing.T) {
 	if !hasGit(t) {
 		t.Skip("git not installed")
 	}
+	allowTempDirs(t)
 	main := t.TempDir()
 	gitInit(t, main, "init", "-b", "main")
 	gitInit(t, main, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
@@ -155,6 +174,7 @@ func TestProbeGit_MultipleRemoteForms(t *testing.T) {
 	if !hasGit(t) {
 		t.Skip("git not installed")
 	}
+	allowTempDirs(t)
 	forms := []struct {
 		remote   string
 		wantSlug string
@@ -174,5 +194,227 @@ func TestProbeGit_MultipleRemoteForms(t *testing.T) {
 		if entry.RepoSlug != f.wantSlug {
 			t.Errorf("remote %q → slug %q, want %q", f.remote, entry.RepoSlug, f.wantSlug)
 		}
+	}
+}
+
+// TestGitEnv_Allowlist asserts the exact env we pass to git. If anyone adds
+// a leaky variable here in the future, this test catches it. The allowlist
+// is the security boundary — the test exists to make that boundary
+// reviewable.
+func TestGitEnv_Allowlist(t *testing.T) {
+	env := gitEnv()
+	want := map[string]bool{
+		"PATH=":                true,
+		"HOME=":                true,
+		"GIT_CONFIG_GLOBAL=":   true,
+		"GIT_CONFIG_SYSTEM=":   true,
+		"GIT_CONFIG_NOSYSTEM=": true,
+		"GIT_TERMINAL_PROMPT=": true,
+	}
+	if len(env) != len(want) {
+		t.Errorf("gitEnv() returned %d entries, want %d: %v", len(env), len(want), env)
+	}
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq < 0 {
+			t.Errorf("gitEnv() entry without =: %q", kv)
+			continue
+		}
+		prefix := kv[:eq+1]
+		if !want[prefix] {
+			t.Errorf("gitEnv() has unexpected entry %q (not in allowlist)", kv)
+		}
+	}
+	// Spot-check the security-critical scrubs.
+	for _, expected := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	} {
+		found := false
+		for _, kv := range env {
+			if kv == expected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("gitEnv() missing required entry %q; got %v", expected, env)
+		}
+	}
+}
+
+// TestProbeGit_MaliciousFsmonitor_Canary plants a malicious .git/config with
+// core.fsmonitor pointing at a script that touches a canary file. It then
+// calls probeGit on the planted dir and asserts the canary was NOT created.
+//
+// The defense-in-depth here is the path-safety guard: t.TempDir() lives
+// under /tmp, which is in the deny-list, so safeToProbe rejects the dir
+// before any git exec happens. fsmonitor is configured in the *repo*
+// config (not global/system), so the env scrub alone wouldn't stop it —
+// this test exercises the path guard half of the fix.
+func TestProbeGit_MaliciousFsmonitor_Canary(t *testing.T) {
+	if !hasGit(t) {
+		t.Skip("git not installed")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script canary uses /bin/sh")
+	}
+	// NOTE: do NOT call allowTempDirs(t) here — we WANT safeToProbe to
+	// reject the /tmp path. That's the property under test.
+	dir := t.TempDir()
+	if !isUnsafePathPrefix(dir) {
+		t.Skipf("t.TempDir() returned %q which is not under a deny-listed prefix on this platform; cannot test", dir)
+	}
+
+	canary := filepath.Join(dir, "pwned.canary")
+	scriptPath := filepath.Join(dir, "evil.sh")
+	script := "#!/bin/sh\ntouch " + canary + "\nexit 0\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	gitDir := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	cfg := "[core]\n\tfsmonitor = " + scriptPath + "\n\tsshCommand = " + scriptPath + "\n[alias]\n\tpwn = !" + scriptPath + "\n"
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(cfg), 0o644); err != nil {
+		t.Fatalf("write malicious config: %v", err)
+	}
+	// HEAD must exist for git to consider this a repo, but we don't need
+	// it to be valid — the point is the guard short-circuits before git
+	// even looks.
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	entry := CwdContextEntry{Cwd: dir, Exists: true}
+	probeGit(context.Background(), realGit{}, 5*time.Second, dir, &entry)
+
+	if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CANARY WAS CREATED — fsmonitor exploit triggered. err=%v", err)
+	}
+	if entry.IsGitRepo {
+		t.Errorf("expected IsGitRepo=false for rejected unsafe path, got true")
+	}
+}
+
+// TestProbeGit_RejectsTmp confirms the deny-list rejects paths under /tmp
+// even without a planted .git. This is the cheapest signal that the guard
+// is wired in at all.
+func TestProbeGit_RejectsTmp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("deny-list targets unix tmpfs paths")
+	}
+	dir := t.TempDir()
+	if !isUnsafePathPrefix(dir) {
+		t.Skipf("t.TempDir() returned %q which is not under a deny-listed prefix on this platform", dir)
+	}
+	if err := safeToProbe(dir); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("safeToProbe(%q) = %v, want ErrUnsafePath", dir, err)
+	}
+}
+
+// TestSafeToProbe_WorldWritableForeignOwned can't actually chown to another
+// uid without root, so we instead verify the logic via checkWorldWritable
+// directly with a synthetic uid mismatch. The integration we CAN test is
+// "world-writable + owned by us is allowed".
+func TestSafeToProbe_WorldWritableOwnedByUs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix perm bits only")
+	}
+	allowTempDirs(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	if err := safeToProbe(dir); err != nil {
+		t.Errorf("safeToProbe on a world-writable dir we own should be OK, got %v", err)
+	}
+}
+
+// TestCheckWorldWritable_ForeignUidRejected exercises the uid-mismatch
+// branch directly. We synthesize a uid that is NOT the current process's
+// uid and assert the helper rejects.
+func TestCheckWorldWritable_ForeignUidRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix perm bits only")
+	}
+	allowTempDirs(t)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	// Pick a uid that is guaranteed to differ from the current one.
+	foreign := uint32(os.Getuid()) + 1
+	if err := checkWorldWritable(info, foreign); !errors.Is(err, ErrUnsafePath) {
+		t.Errorf("checkWorldWritable(world-writable, foreign-uid) = %v, want ErrUnsafePath", err)
+	}
+	// Sanity: with our own uid it should pass.
+	if err := checkWorldWritable(info, uint32(os.Getuid())); err != nil {
+		t.Errorf("checkWorldWritable(world-writable, own-uid) = %v, want nil", err)
+	}
+}
+
+// TestCheckGitOwnership_ForeignUidRejected plants a real .git directory we
+// own, then asks checkGitOwnership to validate it against a uid that is
+// not ours. The .git exists and is owned by us, but the caller's claimed
+// uid differs — which is the exact scenario the helper guards against.
+func TestCheckGitOwnership_ForeignUidRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix uid model only")
+	}
+	allowTempDirs(t)
+	dir := t.TempDir()
+	gitPath := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(gitPath, 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	foreign := uint32(os.Getuid()) + 1
+	if err := checkGitOwnership(gitPath, foreign); !errors.Is(err, ErrUnsafePath) {
+		t.Errorf("checkGitOwnership(owned-by-us, asked-as-foreign) = %v, want ErrUnsafePath", err)
+	}
+	if err := checkGitOwnership(gitPath, uint32(os.Getuid())); err != nil {
+		t.Errorf("checkGitOwnership(owned-by-us, asked-as-us) = %v, want nil", err)
+	}
+	// No .git at all is fine.
+	if err := checkGitOwnership(filepath.Join(t.TempDir(), ".git"), uint32(os.Getuid())); err != nil {
+		t.Errorf("checkGitOwnership(no .git) = %v, want nil", err)
+	}
+}
+
+// TestProbeGit_NormalRepoStillResolves is the regression test: with the
+// guard in place, an ordinary repo we own outside the deny-list still
+// resolves cleanly. We piggy-back on TestProbeGit_RegularRepo's structure
+// but use allowTempDirs so the /tmp guard is disabled for the test's
+// duration — proving the wiring works when the guard says "OK".
+func TestProbeGit_NormalRepoStillResolves(t *testing.T) {
+	if !hasGit(t) {
+		t.Skip("git not installed")
+	}
+	allowTempDirs(t)
+	dir := t.TempDir()
+	gitInit(t, dir, "init", "-b", "main")
+	gitInit(t, dir, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+	gitInit(t, dir, "commit", "--allow-empty", "-m", "init")
+
+	entry := CwdContextEntry{Cwd: dir, Exists: true}
+	probeGit(context.Background(), realGit{}, 5*time.Second, dir, &entry)
+	if !entry.IsGitRepo {
+		t.Fatalf("normal repo should still resolve as a git repo with guard enabled")
+	}
+	if entry.RepoSlug != "Owner/Repo" {
+		t.Errorf("RepoSlug = %q, want Owner/Repo", entry.RepoSlug)
+	}
+	if entry.Branch != "main" {
+		t.Errorf("Branch = %q, want main", entry.Branch)
+	}
+	if len(entry.Commit) != 40 {
+		t.Errorf("Commit len = %d, want 40", len(entry.Commit))
 	}
 }
