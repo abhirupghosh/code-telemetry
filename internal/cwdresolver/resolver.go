@@ -105,6 +105,18 @@ type Resolver struct {
 	gitRunner   gitRunner
 	nowFn       func() time.Time
 	uploaderRef ContextUploader
+
+	// backfillSem caps in-flight runBackfill goroutines to 1. If a tick
+	// fires while a previous backfill is still walking state + transcript
+	// roots, the tick is dropped (logged at INFO) rather than spawning a
+	// concurrent walk that would do redundant work.
+	backfillSem chan struct{}
+
+	// backfillHook is a test seam invoked at the top of runBackfill (when
+	// non-nil). Tests use it to inject a synchronisation point so they can
+	// hold a backfill open and assert that a concurrent trigger is dropped
+	// by the backfillSem gate.
+	backfillHook func()
 }
 
 // New constructs a Resolver. It does not start any goroutines; call Start.
@@ -158,6 +170,7 @@ func New(cfg Config) (*Resolver, error) {
 		gitRunner:   runner,
 		nowFn:       now,
 		uploaderRef: cfg.Uploader,
+		backfillSem: make(chan struct{}, 1),
 	}
 	return r, nil
 }
@@ -191,8 +204,9 @@ func (r *Resolver) Start(ctx context.Context) error {
 	}()
 
 	// Kick off one backfill at startup so we catch anything that grew while
-	// the daemon was off.
-	go r.runBackfill(ctx)
+	// the daemon was off. Use the same single-in-flight gate so concurrent
+	// startup + first tick can't both run.
+	r.triggerBackfill(ctx)
 
 	for {
 		select {
@@ -207,8 +221,23 @@ func (r *Resolver) Start(ctx context.Context) error {
 		case cwd := <-r.queueCh:
 			r.resolveAndShip(ctx, cwd)
 		case <-backfill.C:
-			go r.runBackfill(ctx)
+			r.triggerBackfill(ctx)
 		}
+	}
+}
+
+// triggerBackfill spawns a backfill iff one is not already running. Tickets
+// that fire while the previous backfill is still walking are dropped (logged
+// at INFO) — the in-flight run will cover the same state anyway.
+func (r *Resolver) triggerBackfill(ctx context.Context) {
+	select {
+	case r.backfillSem <- struct{}{}:
+		go func() {
+			defer func() { <-r.backfillSem }()
+			r.runBackfill(ctx)
+		}()
+	default:
+		r.log.Info("cwdresolver: backfill skipped, previous still running")
 	}
 }
 
@@ -340,6 +369,10 @@ func (r *Resolver) runBackfill(ctx context.Context) {
 			r.log.Error("cwdresolver: backfill panicked", "panic", rec)
 		}
 	}()
+
+	if hook := r.backfillHook; hook != nil {
+		hook()
+	}
 
 	// 1. Re-enqueue stale or interesting existing state entries.
 	now := r.nowFn()

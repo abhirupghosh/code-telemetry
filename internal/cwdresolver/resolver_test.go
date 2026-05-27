@@ -361,6 +361,110 @@ func countFileMtimes(t *testing.T, path string, window time.Duration) int {
 	return len(seen)
 }
 
+// TestResolver_BackfillNotConcurrent verifies that triggerBackfill drops a
+// tick when a previous backfill is still in flight, rather than spawning a
+// concurrent walk.
+func TestResolver_BackfillNotConcurrent(t *testing.T) {
+	r := newTestResolver(t, nil, fakeGit{answers: map[string]string{
+		"rev-parse --is-inside-work-tree": "false",
+	}})
+
+	var (
+		startedMu sync.Mutex
+		started   int
+	)
+	release := make(chan struct{})
+	r.backfillHook = func() {
+		startedMu.Lock()
+		started++
+		startedMu.Unlock()
+		<-release
+	}
+
+	ctx := context.Background()
+
+	// First trigger: acquires the semaphore, runs the hook, blocks on
+	// release. We need to wait for the hook to actually enter so the
+	// semaphore is held before the second trigger fires.
+	r.triggerBackfill(ctx)
+	waitDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(waitDeadline) {
+		startedMu.Lock()
+		s := started
+		startedMu.Unlock()
+		if s == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	startedMu.Lock()
+	if started != 1 {
+		startedMu.Unlock()
+		t.Fatalf("first backfill did not start: started=%d", started)
+	}
+	startedMu.Unlock()
+
+	// Second trigger should be dropped because the semaphore is held.
+	r.triggerBackfill(ctx)
+
+	// Give the dropped goroutine a chance to (incorrectly) start.
+	time.Sleep(50 * time.Millisecond)
+
+	startedMu.Lock()
+	if started != 1 {
+		startedMu.Unlock()
+		t.Fatalf("second backfill ran concurrently: started=%d, want 1", started)
+	}
+	startedMu.Unlock()
+
+	// Release the first backfill so the semaphore is freed.
+	close(release)
+
+	// Wait for the in-flight goroutine to drain the semaphore.
+	drained := false
+	drainDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(drainDeadline) {
+		select {
+		case r.backfillSem <- struct{}{}:
+			<-r.backfillSem
+			drained = true
+		default:
+		}
+		if drained {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !drained {
+		t.Fatal("backfillSem was never released after first backfill returned")
+	}
+
+	// Now that the slot is free, a fresh trigger with no blocking hook
+	// should run cleanly and increment the counter to 2.
+	r.backfillHook = func() {
+		startedMu.Lock()
+		started++
+		startedMu.Unlock()
+	}
+	r.triggerBackfill(ctx)
+
+	finalDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(finalDeadline) {
+		startedMu.Lock()
+		s := started
+		startedMu.Unlock()
+		if s == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	startedMu.Lock()
+	defer startedMu.Unlock()
+	if started != 2 {
+		t.Fatalf("post-release backfill did not run: started=%d, want 2", started)
+	}
+}
+
 // drainQueue pulls at most max entries off the queue with a short timeout.
 func drainQueue(r *Resolver, max int) []string {
 	var out []string
