@@ -28,6 +28,9 @@ type Config struct {
 	CodexSQLitePath  string        `json:"codex_sqlite_path"`
 	SQLPollInterval  time.Duration `json:"-"`
 	SQLPollIntervalS int           `json:"sql_poll_interval_seconds"`
+
+	SnapshotInterval  time.Duration `json:"-"`
+	SnapshotIntervalS int           `json:"snapshot_interval_seconds"`
 }
 
 func Load() (*Config, error) {
@@ -48,6 +51,7 @@ func Load() (*Config, error) {
 	applyEnv(c)
 	c.UploadInterval = time.Duration(c.UploadIntervalS) * time.Second
 	c.HTTPTimeout = time.Duration(c.HTTPTimeoutS) * time.Second
+	c.SnapshotInterval = time.Duration(c.SnapshotIntervalS) * time.Second
 
 	if c.NeuraBaseURL == "" {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
@@ -62,13 +66,14 @@ func Load() (*Config, error) {
 func defaults() *Config {
 	home, _ := os.UserHomeDir()
 	return &Config{
-		ClaudeRoot:      filepath.Join(home, ".claude", "projects"),
-		CodexRoot:       filepath.Join(home, ".codex", "sessions"),
-		CodexSQLitePath: filepath.Join(home, ".codex", "logs_2.sqlite"),
-		StatePath:       filepath.Join(userStateDir(), "code-telemetry", "state.json"),
-		UploadIntervalS: 5,
-		HTTPTimeoutS:    30,
-		MaxBatchBytes:   4 * 1024 * 1024,
+		ClaudeRoot:        filepath.Join(home, ".claude", "projects"),
+		CodexRoot:         filepath.Join(home, ".codex", "sessions"),
+		CodexSQLitePath:   filepath.Join(home, ".codex", "logs_2.sqlite"),
+		StatePath:         filepath.Join(userStateDir(), "code-telemetry", "state.json"),
+		UploadIntervalS:   5,
+		HTTPTimeoutS:      30,
+		MaxBatchBytes:     4 * 1024 * 1024,
+		SnapshotIntervalS: 24 * 60 * 60,
 	}
 }
 
