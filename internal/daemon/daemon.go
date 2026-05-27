@@ -136,9 +136,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer w.Close()
-	if err := w.Start(); err != nil {
-		return err
-	}
 
 	if d.resolver != nil {
 		go func() {
@@ -148,7 +145,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
+	// Run catchup BEFORE starting the watcher. If the watcher were started
+	// first, fsnotify events from in-flight writes would queue into the
+	// 1024-slot w.out channel while catchup is doing synchronous handlePath
+	// walks. On a busy machine that buffer can fill, the fsnotify goroutine
+	// then blocks, and the kernel silently coalesces further events — losing
+	// transcript bytes. Walking first means catchup observes whatever's on
+	// disk at startup, then the watcher takes over with an empty queue and
+	// picks up subsequent growth via the file size delta in handlePath.
 	d.catchup(ctx)
+
+	if err := w.Start(); err != nil {
+		return err
+	}
 
 	flushTicker := time.NewTicker(5 * time.Second)
 	defer flushTicker.Stop()
