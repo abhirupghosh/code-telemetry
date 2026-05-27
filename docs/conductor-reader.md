@@ -112,7 +112,7 @@ Env overrides (highest precedence):
     "default_branch": "main"
   },
   "attachment_count": 3,
-  "diff_comment_count": 0,
+  "workspace_diff_comment_count": 0,
   "captured_at": "2026-05-27T12:00:00Z",
   "reader_version": 1
 }
@@ -130,8 +130,12 @@ Env overrides (highest precedence):
 - `linked_workspace_ids` is decoded from Conductor's stored form
   (comma-separated or JSON array) into a plain string list. Empty →
   field omitted.
-- `attachment_count` and `diff_comment_count` are aggregate COUNT
-  subqueries. Either can be set to `0` by config (see below).
+- `attachment_count` and `workspace_diff_comment_count` are aggregate
+  COUNT subqueries. Either can be set to `0` by config (see below).
+  Note that `workspace_diff_comment_count` is per-workspace, not
+  per-session — Conductor's `diff_comments` table is FK'd to
+  `workspace_id` only, so multiple sessions in the same workspace will
+  observe the same count.
 - `session_messages` is **never** read by this reader. Chat content
   lives in the JSONL stream the file tailer already ships; reading it
   here would duplicate ~190k rows on a typical Neura developer's

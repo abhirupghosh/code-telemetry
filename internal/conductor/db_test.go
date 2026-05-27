@@ -76,9 +76,12 @@ func makeTestDB(t *testing.T) string {
 			id TEXT PRIMARY KEY,
 			session_message_id TEXT
 		)`,
+		// Mirrors the live Conductor schema: diff_comments has no
+		// session_id column — only workspace_id. The reader's optional
+		// count subquery scopes by workspace_id accordingly.
 		`CREATE TABLE diff_comments (
 			id TEXT PRIMARY KEY,
-			session_id TEXT
+			workspace_id TEXT
 		)`,
 	}
 	for _, s := range schema {
@@ -207,7 +210,9 @@ func TestQuerySessions_Counts(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO attachments (id, session_message_id) VALUES ('a1','m1'),('a2','m1'),('a3','m2')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO diff_comments (id, session_id) VALUES ('d1','sess-1'),('d2','sess-1')`); err != nil {
+	// Two diff_comments rows in workspace w1 — both should be counted
+	// because the subquery scopes by workspace, not by session.
+	if _, err := db.Exec(`INSERT INTO diff_comments (id, workspace_id) VALUES ('d1','w1'),('d2','w1')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -229,8 +234,54 @@ func TestQuerySessions_Counts(t *testing.T) {
 	if rows[0].AttachmentCount != 3 {
 		t.Errorf("AttachmentCount = %d, want 3", rows[0].AttachmentCount)
 	}
-	if rows[0].DiffCommentCount != 2 {
-		t.Errorf("DiffCommentCount = %d, want 2", rows[0].DiffCommentCount)
+	if rows[0].WorkspaceDiffCommentCount != 2 {
+		t.Errorf("WorkspaceDiffCommentCount = %d, want 2", rows[0].WorkspaceDiffCommentCount)
+	}
+}
+
+// TestQuerySessions_DiffCommentsByWorkspace exercises the post-Mac-verification
+// schema where diff_comments are FK'd to workspace_id (not session_id). It
+// proves the IncludeDiffCommentCount=true path actually succeeds against
+// the real schema shape, and that two sessions in the same workspace
+// observe the same per-workspace count.
+func TestQuerySessions_DiffCommentsByWorkspace(t *testing.T) {
+	dbPath := makeTestDB(t)
+	seedRow(t, dbPath, "sess-a", "uuid-a", "claude", "2026-05-27T10:00:00Z")
+	seedRow(t, dbPath, "sess-b", "uuid-b", "claude", "2026-05-27T11:00:00Z")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three diff comments scoped to workspace w1 (both sessions share
+	// that workspace), plus one orphan in an unknown workspace that
+	// should be excluded from the count.
+	if _, err := db.Exec(`INSERT INTO diff_comments (id, workspace_id)
+		VALUES ('dc1','w1'),('dc2','w1'),('dc3','w1'),('dc4','w-other')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	rdb, err := openReadOnly(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdb.Close()
+
+	rows, err := querySessions(context.Background(), rdb, time.Time{}, QueryOptions{
+		IncludeDiffCommentCount: true,
+	})
+	if err != nil {
+		t.Fatalf("query with IncludeDiffCommentCount=true must succeed against real schema: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	for _, r := range rows {
+		if r.WorkspaceDiffCommentCount != 3 {
+			t.Errorf("session %s WorkspaceDiffCommentCount = %d, want 3 (per-workspace count)",
+				r.ClaudeSessionID, r.WorkspaceDiffCommentCount)
+		}
 	}
 }
 
@@ -242,7 +293,7 @@ func TestQuerySessions_CountsOffByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = db.Exec(`INSERT INTO diff_comments (id, session_id) VALUES ('d1','sess-1')`)
+	_, _ = db.Exec(`INSERT INTO diff_comments (id, workspace_id) VALUES ('d1','w1')`)
 	db.Close()
 
 	rdb, err := openReadOnly(dbPath)
@@ -254,8 +305,8 @@ func TestQuerySessions_CountsOffByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows[0].DiffCommentCount != 0 {
-		t.Errorf("expected count off; got %d", rows[0].DiffCommentCount)
+	if rows[0].WorkspaceDiffCommentCount != 0 {
+		t.Errorf("expected count off; got %d", rows[0].WorkspaceDiffCommentCount)
 	}
 }
 

@@ -75,8 +75,8 @@ type ConductorSessionMeta struct {
 	Workspace WorkspaceMeta `json:"workspace"`
 	Repo      RepoMeta      `json:"repo"`
 
-	AttachmentCount  int `json:"attachment_count"`
-	DiffCommentCount int `json:"diff_comment_count"`
+	AttachmentCount           int `json:"attachment_count"`
+	WorkspaceDiffCommentCount int `json:"workspace_diff_comment_count"`
 
 	CapturedAt    time.Time `json:"captured_at"`
 	ReaderVersion int       `json:"reader_version"`
@@ -206,7 +206,11 @@ func querySessions(ctx context.Context, db *sql.DB, after time.Time, opts QueryO
 		q.WriteString(", 0")
 	}
 	if opts.IncludeDiffCommentCount {
-		q.WriteString(", (SELECT COUNT(1) FROM diff_comments dc WHERE dc.session_id = s.id)")
+		// diff_comments has no session_id column in the live Conductor
+		// schema; the only FK is workspace_id. The resulting count is
+		// shared across every session in the same workspace — which is
+		// why the wire field is named WorkspaceDiffCommentCount.
+		q.WriteString(", (SELECT COUNT(1) FROM diff_comments dc WHERE dc.workspace_id = s.workspace_id)")
 	} else {
 		q.WriteString(", 0")
 	}
@@ -293,9 +297,9 @@ func querySessions(ctx context.Context, db *sql.DB, after time.Time, opts QueryO
 				RootPath:      rRoot.String,
 				DefaultBranch: rDefaultBranch.String,
 			},
-			AttachmentCount:  int(attachCount.Int64),
-			DiffCommentCount: int(diffCount.Int64),
-			ReaderVersion:    ReaderVersion,
+			AttachmentCount:           int(attachCount.Int64),
+			WorkspaceDiffCommentCount: int(diffCount.Int64),
+			ReaderVersion:             ReaderVersion,
 		}
 		out = append(out, meta)
 	}
