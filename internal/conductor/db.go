@@ -201,7 +201,10 @@ func querySessions(ctx context.Context, db *sql.DB, after time.Time, opts QueryO
 	q.WriteString("SELECT ")
 	q.WriteString(strings.Join(cols, ", "))
 	if opts.IncludeAttachmentCount {
-		q.WriteString(", (SELECT COUNT(1) FROM attachments a WHERE a.session_message_id IN (SELECT m.id FROM session_messages m WHERE m.session_id = s.id))")
+		// attachments has its own session_id FK, so count directly
+		// instead of round-tripping through session_messages (188k rows
+		// on a typical Neura developer's laptop).
+		q.WriteString(", (SELECT COUNT(1) FROM attachments a WHERE a.session_id = s.id)")
 	} else {
 		q.WriteString(", 0")
 	}

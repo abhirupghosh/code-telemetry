@@ -72,9 +72,13 @@ func makeTestDB(t *testing.T) string {
 			id TEXT PRIMARY KEY,
 			session_id TEXT
 		)`,
+		// attachments has a direct session_id FK in the live Conductor
+		// schema; the reader counts via that column rather than
+		// joining through session_messages (188k rows on a typical
+		// developer laptop).
 		`CREATE TABLE attachments (
 			id TEXT PRIMARY KEY,
-			session_message_id TEXT
+			session_id TEXT
 		)`,
 		// Mirrors the live Conductor schema: diff_comments has no
 		// session_id column — only workspace_id. The reader's optional
@@ -207,7 +211,7 @@ func TestQuerySessions_Counts(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO session_messages (id, session_id) VALUES ('m1','sess-1'),('m2','sess-1')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO attachments (id, session_message_id) VALUES ('a1','m1'),('a2','m1'),('a3','m2')`); err != nil {
+	if _, err := db.Exec(`INSERT INTO attachments (id, session_id) VALUES ('a1','sess-1'),('a2','sess-1'),('a3','sess-1')`); err != nil {
 		t.Fatal(err)
 	}
 	// Two diff_comments rows in workspace w1 — both should be counted
