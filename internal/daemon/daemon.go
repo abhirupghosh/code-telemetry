@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/config"
+	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
 	"github.com/abhirupghosh/code-telemetry/internal/sqltailer"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
@@ -27,6 +28,7 @@ type Daemon struct {
 	up       *uploader.Client
 	sources  []sources.Source
 	srcByDir map[string]sources.Source
+	resolver *cwdresolver.Resolver
 
 	flushOnce sync.Once
 }
@@ -52,14 +54,45 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	}
 	up := uploader.New(cfg.NeuraBaseURL, cfg.APIKey, cfg.HTTPTimeout)
 
-	return &Daemon{
+	d := &Daemon{
 		cfg:      cfg,
 		log:      log,
 		store:    store,
 		up:       up,
 		sources:  srcs,
 		srcByDir: byDir,
-	}, nil
+	}
+	if cfg.CwdResolver.Enabled {
+		resolver, err := buildResolver(cfg, log, up, srcs)
+		if err != nil {
+			return nil, err
+		}
+		d.resolver = resolver
+	}
+	return d, nil
+}
+
+func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source) (*cwdresolver.Resolver, error) {
+	roots := make([]string, 0, len(srcs))
+	for _, s := range srcs {
+		if s.Root != "" {
+			roots = append(roots, s.Root)
+		}
+	}
+	statePath := cfg.CwdResolver.StatePath
+	if statePath == "" {
+		statePath = filepath.Join(filepath.Dir(cfg.StatePath), "cwd-context.json")
+	}
+	return cwdresolver.New(cwdresolver.Config{
+		StatePath:       statePath,
+		TTL:             time.Duration(cfg.CwdResolver.TTLHours) * time.Hour,
+		BackfillEvery:   time.Duration(cfg.CwdResolver.BackfillMinutes) * time.Minute,
+		GitTimeout:      time.Duration(cfg.CwdResolver.GitTimeoutS) * time.Second,
+		UploadEnabled:   cfg.CwdResolver.UploadEnabled,
+		Uploader:        up,
+		Logger:          log,
+		TranscriptRoots: roots,
+	})
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
@@ -92,6 +125,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
+	if d.resolver != nil {
+		go func() {
+			if err := d.resolver.Start(ctx); err != nil {
+				d.log.Warn("cwd resolver exited", "err", err)
+			}
+		}()
+	}
+
 	d.catchup(ctx)
 
 	flushTicker := time.NewTicker(5 * time.Second)
@@ -102,7 +143,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		defer t.Close()
 	}
 
-	sqlTicker := time.NewTicker(60 * time.Second)
+	sqlInterval := d.cfg.SnapshotInterval
+	if sqlInterval <= 0 {
+		sqlInterval = 60 * time.Second
+	}
+	sqlTicker := time.NewTicker(sqlInterval)
 	defer sqlTicker.Stop()
 	go d.runSQLTailers(ctx, tailers) // initial sync on startup
 
@@ -112,6 +157,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.flushOnce.Do(func() {
 				if err := d.store.Flush(); err != nil {
 					d.log.Warn("state flush failed", "err", err)
+				}
+				if d.resolver != nil {
+					fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					if err := d.resolver.Flush(fctx); err != nil {
+						d.log.Warn("cwd resolver flush failed", "err", err)
+					}
+					cancel()
 				}
 			})
 			return nil
@@ -219,6 +271,13 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 		return start, nil
 	}
 	buf = buf[:cut+1]
+
+	// Hand the freshly-read bytes to the cwd resolver before we ship —
+	// this is the inline trigger that catches cwds while their dirs are
+	// still likely to exist on disk.
+	if d.resolver != nil {
+		d.resolver.Observe(buf)
+	}
 
 	sessionID := src.SessionID(path)
 	offset := start
