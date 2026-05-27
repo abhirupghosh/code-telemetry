@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -166,6 +168,91 @@ func TestIdempotencyKey_Stable(t *testing.T) {
 	other := stamp.Add(time.Second)
 	if idempotencyKey("sess-1", other) == k1 {
 		t.Error("key did not change with timestamp")
+	}
+}
+
+// TestStateFile_ConcurrentRecordAndFlush_NoBlock asserts flush()'s disk
+// I/O does not stall concurrent recordEmitted() callers. With the old
+// "hold mutex across WriteFile+Rename" pattern, every recordEmitted
+// serialised behind a flush; with the snapshot pattern the lock is
+// held only for the brief deep-copy of conductorState.
+func TestStateFile_ConcurrentRecordAndFlush_NoBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "conductor.json")
+	s, err := loadStateFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base, _ := time.Parse(time.RFC3339, "2026-05-27T10:00:00Z")
+	// Seed enough state that marshal+write isn't trivial.
+	for i := 0; i < 500; i++ {
+		s.recordEmitted("seed-"+strconv.Itoa(i), base.Add(time.Duration(i)*time.Second))
+	}
+	if err := s.flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 32
+	const perWriter = 100
+
+	start := make(chan struct{})
+	done := make(chan time.Duration, writers)
+
+	var wg sync.WaitGroup
+	wg.Add(writers + 1)
+
+	for w := 0; w < writers; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			<-start
+			t0 := time.Now()
+			for i := 0; i < perWriter; i++ {
+				sess := "hot-" + strconv.Itoa(w) + "-" + strconv.Itoa(i)
+				s.recordEmitted(sess, base.Add(time.Duration(w*perWriter+i)*time.Millisecond))
+			}
+			done <- time.Since(t0)
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 30; i++ {
+			if err := s.flush(); err != nil {
+				t.Errorf("flush during concurrent records: %v", err)
+				return
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(done)
+
+	const budget = 2 * time.Second
+	var slowest time.Duration
+	for d := range done {
+		if d > slowest {
+			slowest = d
+		}
+	}
+	if slowest > budget {
+		t.Fatalf("slowest writer took %v, exceeds budget %v (flush is blocking records)", slowest, budget)
+	}
+
+	if err := s.flush(); err != nil {
+		t.Fatalf("final flush: %v", err)
+	}
+	// Spot-check that all writers' records are present.
+	for w := 0; w < writers; w++ {
+		for i := 0; i < perWriter; i++ {
+			sess := "hot-" + strconv.Itoa(w) + "-" + strconv.Itoa(i)
+			stamp := base.Add(time.Duration(w*perWriter+i) * time.Millisecond)
+			if !s.alreadyEmitted(sess, stamp) {
+				t.Fatalf("missing record %s @ %v", sess, stamp)
+			}
+		}
 	}
 }
 

@@ -11,10 +11,16 @@ import (
 // by hash (not raw cwd) because hash already incorporates hostname and is
 // a stable idempotency key shared with the server.
 type stateFile struct {
-	path  string
-	mu    sync.Mutex
-	dirty bool
-	data  map[string]CwdContextEntry
+	path string
+	mu   sync.Mutex
+	// version increments on every put. flushedVersion is the value of
+	// version at the start of the last successful disk write. dirty iff
+	// version != flushedVersion. Using a counter (not a bool) lets us
+	// release the lock during marshal+write+rename and still detect
+	// "another put landed mid-flush" so we don't clear dirty prematurely.
+	version        uint64
+	flushedVersion uint64
+	data           map[string]CwdContextEntry
 }
 
 func loadStateFile(path string) (*stateFile, error) {
@@ -47,7 +53,7 @@ func (s *stateFile) get(hash string) (CwdContextEntry, bool) {
 func (s *stateFile) put(hash string, entry CwdContextEntry) {
 	s.mu.Lock()
 	s.data[hash] = entry
-	s.dirty = true
+	s.version++
 	s.mu.Unlock()
 }
 
@@ -61,13 +67,23 @@ func (s *stateFile) snapshot() []CwdContextEntry {
 	return out
 }
 
+// flush serialises state to disk atomically without holding the mutex
+// across the marshal/write/rename. See state.go in package state for the
+// rationale — same pattern, same correctness argument.
 func (s *stateFile) flush() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.dirty {
+	if s.version == s.flushedVersion {
+		s.mu.Unlock()
 		return nil
 	}
-	data, err := json.MarshalIndent(s.data, "", "  ")
+	snapshotVersion := s.version
+	snapshot := make(map[string]CwdContextEntry, len(s.data))
+	for k, v := range s.data {
+		snapshot[k] = v
+	}
+	s.mu.Unlock()
+
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -78,6 +94,11 @@ func (s *stateFile) flush() error {
 	if err := os.Rename(tmp, s.path); err != nil {
 		return err
 	}
-	s.dirty = false
+
+	s.mu.Lock()
+	if snapshotVersion > s.flushedVersion {
+		s.flushedVersion = snapshotVersion
+	}
+	s.mu.Unlock()
 	return nil
 }

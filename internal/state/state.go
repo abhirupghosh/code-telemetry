@@ -18,10 +18,17 @@ type FileState struct {
 }
 
 type Store struct {
-	path  string
-	mu    sync.Mutex
-	dirty bool
-	data  map[string]FileState
+	path string
+	mu   sync.Mutex
+	// version increments on every Put. flushedVersion is the value of
+	// version at the start of the last successful disk write. The store
+	// is "dirty" iff version != flushedVersion. We use a counter rather
+	// than a bool so we can safely release the lock during I/O: if a Put
+	// lands mid-flush it bumps version, and the post-write reconciliation
+	// notices the mismatch and leaves the store dirty for the next tick.
+	version        uint64
+	flushedVersion uint64
+	data           map[string]FileState
 }
 
 func key(source, path string) string { return source + "|" + path }
@@ -49,17 +56,32 @@ func (s *Store) Get(source, path string) (FileState, bool) {
 func (s *Store) Put(f FileState) {
 	s.mu.Lock()
 	s.data[key(f.Source, f.Path)] = f
-	s.dirty = true
+	s.version++
 	s.mu.Unlock()
 }
 
+// Flush serialises the current state to disk atomically. The mutex is
+// held only long enough to snapshot the map (shallow copy — FileState is
+// a value type, so this is safe) and read the current version counter.
+// Marshal + WriteFile + Rename run with the lock released so concurrent
+// Put callers are never blocked by slow disk I/O. After a successful
+// rename we briefly re-acquire the lock and only mark the store clean
+// if no Put landed mid-flush — otherwise the next Flush will pick up
+// the new writes.
 func (s *Store) Flush() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.dirty {
+	if s.version == s.flushedVersion {
+		s.mu.Unlock()
 		return nil
 	}
-	data, err := json.MarshalIndent(s.data, "", "  ")
+	snapshotVersion := s.version
+	snapshot := make(map[string]FileState, len(s.data))
+	for k, v := range s.data {
+		snapshot[k] = v
+	}
+	s.mu.Unlock()
+
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -70,6 +92,11 @@ func (s *Store) Flush() error {
 	if err := os.Rename(tmp, s.path); err != nil {
 		return err
 	}
-	s.dirty = false
+
+	s.mu.Lock()
+	if snapshotVersion > s.flushedVersion {
+		s.flushedVersion = snapshotVersion
+	}
+	s.mu.Unlock()
 	return nil
 }

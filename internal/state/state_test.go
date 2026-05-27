@@ -266,6 +266,106 @@ func TestStore_InodeFieldRoundTripsIndependently(t *testing.T) {
 	}
 }
 
+// TestState_ConcurrentPutAndFlush_NoBlock asserts the cardinal property of
+// the snapshot-then-write Flush: Put callers are not stalled by Flush's
+// disk I/O. We pre-create the on-disk file with realistic content, then
+// fire a Flush while 32 writers issue rapid Puts. With the old "hold the
+// mutex across WriteFile+Rename" pattern, every Put serialises behind the
+// flush; with the snapshot pattern the lock is held only for the brief
+// shallow-copy. We assert all Puts complete well under a generous bound
+// even when Flush is in flight.
+func TestState_ConcurrentPutAndFlush_NoBlock(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed enough state that marshal+write is non-trivial.
+	for i := 0; i < 500; i++ {
+		s.Put(FileState{
+			Source:       "claude",
+			Path:         filepath.Join("/seed", fmtKey(0, i)),
+			SyncedOffset: int64(i),
+		})
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 32
+	const perWriter = 100
+
+	start := make(chan struct{})
+	done := make(chan time.Duration, writers)
+
+	var wg sync.WaitGroup
+	wg.Add(writers + 1)
+
+	for w := 0; w < writers; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			<-start
+			t0 := time.Now()
+			for i := 0; i < perWriter; i++ {
+				s.Put(FileState{
+					Source:       "claude",
+					Path:         filepath.Join("/hot", fmtKey(w, i)),
+					SyncedOffset: int64(i),
+				})
+			}
+			done <- time.Since(t0)
+		}()
+	}
+
+	// Flush loop racing the writers — exercises the snapshot path
+	// repeatedly while Puts are in flight.
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 30; i++ {
+			if err := s.Flush(); err != nil {
+				t.Errorf("Flush during concurrent puts: %v", err)
+				return
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(done)
+
+	// Generous upper bound — on any reasonable disk a 100-Put burst
+	// completes in <100ms. The point of the test is that Flush's I/O
+	// doesn't serialise Puts: with the old lock-held-across-write
+	// pattern, contended Puts can stall for entire flush durations.
+	const budget = 2 * time.Second
+	var slowest time.Duration
+	for d := range done {
+		if d > slowest {
+			slowest = d
+		}
+	}
+	if slowest > budget {
+		t.Fatalf("slowest writer took %v, exceeds budget %v (Flush is blocking Puts)", slowest, budget)
+	}
+
+	// Final Flush + correctness check: every key landed.
+	if err := s.Flush(); err != nil {
+		t.Fatalf("final Flush: %v", err)
+	}
+	for w := 0; w < writers; w++ {
+		for i := 0; i < perWriter; i++ {
+			if _, ok := s.Get("claude", filepath.Join("/hot", fmtKey(w, i))); !ok {
+				t.Fatalf("missing key writer=%d i=%d", w, i)
+			}
+		}
+	}
+}
+
 // --- helpers
 
 func fmtKey(w, i int) string {

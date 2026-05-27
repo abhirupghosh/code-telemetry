@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -104,5 +106,88 @@ func TestStateFile_AtomicWrite(t *testing.T) {
 	}
 	if _, ok := parsed["h"]; !ok {
 		t.Fatal("key missing")
+	}
+}
+
+// TestStateFile_ConcurrentPutAndFlush_NoBlock asserts that flush()'s
+// disk I/O does not stall concurrent put() callers. With the old
+// "hold mutex across WriteFile+Rename" pattern, every put serialised
+// behind a flush; with the snapshot pattern the lock is held only for
+// a brief shallow copy.
+func TestStateFile_ConcurrentPutAndFlush_NoBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cwd-context.json")
+	s, err := loadStateFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed enough data that marshal+write isn't trivial.
+	for i := 0; i < 500; i++ {
+		h := "seed-" + strconv.Itoa(i)
+		s.put(h, CwdContextEntry{CwdHash: h, Cwd: "/seed/" + h, Hostname: "host"})
+	}
+	if err := s.flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 32
+	const perWriter = 100
+
+	start := make(chan struct{})
+	done := make(chan time.Duration, writers)
+
+	var wg sync.WaitGroup
+	wg.Add(writers + 1)
+
+	for w := 0; w < writers; w++ {
+		w := w
+		go func() {
+			defer wg.Done()
+			<-start
+			t0 := time.Now()
+			for i := 0; i < perWriter; i++ {
+				h := "hot-" + strconv.Itoa(w) + "-" + strconv.Itoa(i)
+				s.put(h, CwdContextEntry{CwdHash: h, Cwd: "/hot/" + h, Hostname: "host"})
+			}
+			done <- time.Since(t0)
+		}()
+	}
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 30; i++ {
+			if err := s.flush(); err != nil {
+				t.Errorf("flush during concurrent puts: %v", err)
+				return
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(done)
+
+	const budget = 2 * time.Second
+	var slowest time.Duration
+	for d := range done {
+		if d > slowest {
+			slowest = d
+		}
+	}
+	if slowest > budget {
+		t.Fatalf("slowest writer took %v, exceeds budget %v (flush is blocking puts)", slowest, budget)
+	}
+
+	if err := s.flush(); err != nil {
+		t.Fatalf("final flush: %v", err)
+	}
+	for w := 0; w < writers; w++ {
+		for i := 0; i < perWriter; i++ {
+			h := "hot-" + strconv.Itoa(w) + "-" + strconv.Itoa(i)
+			if _, ok := s.get(h); !ok {
+				t.Fatalf("missing key %s", h)
+			}
+		}
 	}
 }

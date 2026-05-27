@@ -25,10 +25,17 @@ import (
 // last_user_message_at we have ever emitted), used as the >? predicate
 // in the SQL WHERE clause so each poll touches as few rows as possible.
 type stateFile struct {
-	path  string
-	mu    sync.Mutex
-	dirty bool
-	data  conductorState
+	path string
+	mu   sync.Mutex
+	// version increments on every mutating call (recordEmitted,
+	// markCoverageGapEmitted). flushedVersion is the value of version at
+	// the start of the last successful disk write. The store is dirty
+	// iff version != flushedVersion. We track a counter (not a bool) so
+	// flush() can release the lock during marshal+write+rename without
+	// risking a Put-during-flush silently clearing the dirty flag.
+	version        uint64
+	flushedVersion uint64
+	data           conductorState
 }
 
 type conductorState struct {
@@ -110,7 +117,7 @@ func (s *stateFile) recordEmitted(claudeSessionID string, lastMsg time.Time) {
 	if stamp > s.data.EmittedWatermark {
 		s.data.EmittedWatermark = stamp
 	}
-	s.dirty = true
+	s.version++
 	s.mu.Unlock()
 }
 
@@ -119,7 +126,7 @@ func (s *stateFile) markCoverageGapEmitted() {
 	s.mu.Lock()
 	if !s.data.CoverageGapEmitted {
 		s.data.CoverageGapEmitted = true
-		s.dirty = true
+		s.version++
 	}
 	s.mu.Unlock()
 }
@@ -130,13 +137,29 @@ func (s *stateFile) coverageGapEmitted() bool {
 	return s.data.CoverageGapEmitted
 }
 
+// flush serialises state to disk atomically without holding the mutex
+// across marshal/write/rename. SessionWatermark is deep-copied (it's a
+// map, not a value type) so the marshal pass cannot race with concurrent
+// recordEmitted callers. See state.go in package state for the version-
+// counter rationale.
 func (s *stateFile) flush() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.dirty {
+	if s.version == s.flushedVersion {
+		s.mu.Unlock()
 		return nil
 	}
-	data, err := json.MarshalIndent(s.data, "", "  ")
+	snapshotVersion := s.version
+	snapshot := conductorState{
+		SessionWatermark:   make(map[string]string, len(s.data.SessionWatermark)),
+		EmittedWatermark:   s.data.EmittedWatermark,
+		CoverageGapEmitted: s.data.CoverageGapEmitted,
+	}
+	for k, v := range s.data.SessionWatermark {
+		snapshot.SessionWatermark[k] = v
+	}
+	s.mu.Unlock()
+
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -147,7 +170,12 @@ func (s *stateFile) flush() error {
 	if err := os.Rename(tmp, s.path); err != nil {
 		return err
 	}
-	s.dirty = false
+
+	s.mu.Lock()
+	if snapshotVersion > s.flushedVersion {
+		s.flushedVersion = snapshotVersion
+	}
+	s.mu.Unlock()
 	return nil
 }
 
