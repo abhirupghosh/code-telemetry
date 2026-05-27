@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
@@ -29,6 +30,7 @@ type Daemon struct {
 	sources  []sources.Source
 	srcByDir map[string]sources.Source
 	resolver *cwdresolver.Resolver
+	conduct  *conductor.Reader
 
 	flushOnce sync.Once
 }
@@ -60,6 +62,17 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		}
 		d.resolver = resolver
 	}
+	// Conductor reader is allocated unconditionally when enabled; the
+	// reader itself auto-detects whether the DB is actually present
+	// and returns from Start cleanly on non-macOS hosts. This keeps
+	// the daemon wiring identical on every platform.
+	if cfg.Conductor.Enabled {
+		reader, err := buildConductorReader(cfg, log, up)
+		if err != nil {
+			return nil, err
+		}
+		d.conduct = reader
+	}
 	return d, nil
 }
 
@@ -85,6 +98,25 @@ func buildSources(cfg *config.Config) []sources.Source {
 		{Name: "claude", Root: cfg.ClaudeRoot, Files: claudeFiles},
 		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
 	}
+}
+
+func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Client) (*conductor.Reader, error) {
+	statePath := cfg.Conductor.StatePath
+	if statePath == "" {
+		statePath = filepath.Join(filepath.Dir(cfg.StatePath), "conductor.json")
+	}
+	poll := time.Duration(cfg.Conductor.PollMinutes) * time.Minute
+	return conductor.New(conductor.Config{
+		Enabled:                 true,
+		DBPath:                  cfg.Conductor.DBPath,
+		PollInterval:            poll,
+		StatePath:               statePath,
+		Uploader:                up,
+		Logger:                  log,
+		UploadEnabled:           cfg.Conductor.UploadEnabled,
+		IncludeAttachmentCount:  cfg.Conductor.IncludeAttachments,
+		IncludeDiffCommentCount: cfg.Conductor.IncludeDiffComments,
+	})
 }
 
 func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source) (*cwdresolver.Resolver, error) {
@@ -144,6 +176,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	if d.conduct != nil {
+		go func() {
+			if err := d.conduct.Start(ctx); err != nil {
+				d.log.Warn("conductor reader exited", "err", err)
+			}
+		}()
+	}
 
 	// Run catchup BEFORE starting the watcher. If the watcher were started
 	// first, fsnotify events from in-flight writes would queue into the
@@ -186,6 +225,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 					fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					if err := d.resolver.Flush(fctx); err != nil {
 						d.log.Warn("cwd resolver flush failed", "err", err)
+					}
+					cancel()
+				}
+				if d.conduct != nil {
+					fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					if err := d.conduct.Flush(fctx); err != nil {
+						d.log.Warn("conductor reader flush failed", "err", err)
 					}
 					cancel()
 				}
