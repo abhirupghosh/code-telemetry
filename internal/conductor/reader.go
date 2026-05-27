@@ -68,7 +68,16 @@ type Config struct {
 
 	// nowFn is a test seam.
 	nowFn func() time.Time
+
+	// detector is a test seam for the Conductor-present gate. When nil,
+	// the Reader uses defaultDetector (which wraps IsConductorPresent).
+	// Tests inject this to exercise the gate's branches on any OS.
+	detector func() bool
 }
+
+// defaultDetector wraps IsConductorPresent so the gate can be overridden
+// in tests without touching the production detection code.
+var defaultDetector = func(dbPath string) bool { return IsConductorPresent(dbPath) }
 
 // Reader polls the Conductor SQLite DB on a schedule and ships changed
 // session metadata to the configured uploader.
@@ -79,6 +88,7 @@ type Reader struct {
 	uploadMu sync.RWMutex
 	uploadOK bool
 	nowFn    func() time.Time
+	detector func() bool
 }
 
 // New constructs a Reader. It does not open the DB or start any
@@ -113,12 +123,18 @@ func New(cfg Config) (*Reader, error) {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
+	detector := cfg.detector
+	if detector == nil {
+		dbPath := cfg.DBPath
+		detector = func() bool { return defaultDetector(dbPath) }
+	}
 	return &Reader{
 		cfg:      cfg,
 		log:      cfg.Logger,
 		state:    st,
 		uploadOK: cfg.UploadEnabled,
 		nowFn:    now,
+		detector: detector,
 	}, nil
 }
 
@@ -130,7 +146,7 @@ func (r *Reader) Start(ctx context.Context) error {
 		r.log.Info("conductor: reader disabled in config, exiting")
 		return nil
 	}
-	if !IsConductorPresent(r.cfg.DBPath) {
+	if !r.detector() {
 		r.log.Info("conductor: db not present, reader will not start",
 			"db_path", r.cfg.DBPath)
 		return nil

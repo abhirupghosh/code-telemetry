@@ -212,19 +212,58 @@ func TestReader_StartReturnsWhenDisabled(t *testing.T) {
 	}
 }
 
-func TestReader_StartReturnsWhenDBMissing(t *testing.T) {
+// TestReader_StartReturnsImmediately_WhenDetectorSaysNo verifies the
+// Conductor-present gate short-circuits Start on any OS by injecting a
+// detector that always returns false. The previous version of this test
+// relied on IsConductorPresent's GOOS=darwin gate and so passed trivially
+// on Linux without exercising the seam.
+func TestReader_StartReturnsImmediately_WhenDetectorSaysNo(t *testing.T) {
 	r, err := New(Config{
 		Enabled:   true,
 		DBPath:    filepath.Join(t.TempDir(), "nope.db"),
 		StatePath: filepath.Join(t.TempDir(), "c.json"),
+		detector:  func() bool { return false },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// Tight bound: Start should return almost instantly, well under the
+	// 1s context cancel below.
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.Start(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Start(detector=false) returned %v, want nil", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Start did not return when detector=false")
+	}
+}
+
+// TestReader_StartProceeds_WhenDetectorSaysYes_ButDBMissing forces the
+// detector to "yes" but points at a non-existent DB. The reader must
+// log an open error in poll() and exit cleanly on ctx cancellation
+// without crashing — proving the open-failure path is gracefully handled
+// downstream of the detector gate.
+func TestReader_StartProceeds_WhenDetectorSaysYes_ButDBMissing(t *testing.T) {
+	r, err := New(Config{
+		Enabled:      true,
+		DBPath:       filepath.Join(t.TempDir(), "nope.db"),
+		StatePath:    filepath.Join(t.TempDir(), "c.json"),
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		PollInterval: 1 * time.Hour, // suppress the ticker; we only care about the first immediate poll
+		detector:     func() bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if err := r.Start(ctx); err != nil {
-		t.Errorf("Start(missing db) returned %v, want nil", err)
+		t.Errorf("Start(detector=true, missing db) returned %v, want nil", err)
 	}
 }
 
