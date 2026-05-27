@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -322,11 +323,30 @@ func countRecentCodexSessions(ctx context.Context, db *sql.DB, since time.Time) 
 }
 
 // truncate caps s at limit runes. Returns s unchanged if shorter.
+//
+// We walk the string with utf8.DecodeRuneInString rather than converting
+// to []rune so we avoid allocating a rune slice on every call (these
+// fields can be hundreds of KB of CJK / emoji-heavy chat metadata). The
+// byte length is a cheap upper bound for the rune count, so we can early
+// out when s is obviously short. Otherwise we accumulate byte offsets
+// until we have consumed `limit` runes and slice there — this guarantees
+// the result is always valid UTF-8 and never splits a multi-byte
+// codepoint.
 func truncate(s string, limit int) string {
+	// Fast path: byte length is a strict upper bound on rune count, so
+	// if it already fits we can skip the walk entirely.
 	if len(s) <= limit {
 		return s
 	}
-	return s[:limit]
+	offset := 0
+	for i := 0; i < limit; i++ {
+		if offset >= len(s) {
+			break
+		}
+		_, size := utf8.DecodeRuneInString(s[offset:])
+		offset += size
+	}
+	return s[:offset]
 }
 
 // splitLinkedIDs parses Conductor's `linked_workspace_ids` column. The DB

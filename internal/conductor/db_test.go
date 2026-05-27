@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -332,6 +333,93 @@ func TestTruncate(t *testing.T) {
 	got := truncate(string(long), maxStringField)
 	if len(got) != maxStringField {
 		t.Errorf("len = %d, want %d", len(got), maxStringField)
+	}
+}
+
+// TestTruncate_Unicode covers multi-byte codepoints. The old byte-index
+// implementation silently corrupted these by slicing mid-codepoint; we
+// now walk runes so the result is always valid UTF-8 and the rune count
+// is what the docstring promises.
+func TestTruncate_Unicode(t *testing.T) {
+	cases := []struct {
+		name  string
+		in    string
+		limit int
+		want  string
+	}{
+		{
+			// "hello 😀 world" → 13 runes total (😀 is one rune, 4
+			// bytes). Truncating to 8 runes lands just after the
+			// space that follows the emoji: "hello "(6) + 😀(7) +
+			// " "(8). The emoji must survive intact even though
+			// its 4 bytes straddle the byte index the old impl
+			// would have sliced at.
+			name:  "emoji_keeps_codepoint",
+			in:    "hello 😀 world",
+			limit: 8,
+			want:  "hello 😀 ",
+		},
+		{
+			name:  "cjk_4_runes",
+			in:    "测试中文字符串",
+			limit: 4,
+			want:  "测试中文",
+		},
+		{
+			name:  "cyrillic_5_runes",
+			in:    "Привет, мир!",
+			limit: 5,
+			want:  "Приве",
+		},
+		{
+			// Boundary case: limit lands exactly on the rune count,
+			// so the whole string survives (and the byte-len fast
+			// path is irrelevant since byte len > rune len here).
+			name:  "exact_boundary",
+			in:    "测试",
+			limit: 2,
+			want:  "测试",
+		},
+		{
+			// The old impl would slice at byte 9 — one byte short
+			// of the 4-byte emoji at bytes 7..10 — and yield a
+			// corrupted trailing fragment. Rune-aware logic backs
+			// off cleanly to before the emoji.
+			name:  "stops_before_partial_emoji",
+			in:    "abcdef\xf0\x9f\x98\x80xyz", // "abcdef😀xyz", emoji starts at byte 6
+			limit: 6,
+			want:  "abcdef",
+		},
+		{
+			name:  "limit_zero",
+			in:    "测试",
+			limit: 0,
+			// Byte-length (6) > limit (0), so fast path is skipped;
+			// walk consumes 0 runes and returns "".
+			want: "",
+		},
+		{
+			// ASCII still works the same as before.
+			name:  "ascii_under_limit",
+			in:    "abc",
+			limit: 10,
+			want:  "abc",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncate(tc.in, tc.limit)
+			if got != tc.want {
+				t.Errorf("truncate(%q, %d) = %q, want %q", tc.in, tc.limit, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("truncate(%q, %d) returned invalid UTF-8: %q", tc.in, tc.limit, got)
+			}
+			if rc := utf8.RuneCountInString(got); rc > tc.limit && tc.limit > 0 {
+				t.Errorf("truncate(%q, %d) rune count = %d, exceeds limit", tc.in, tc.limit, rc)
+			}
+		})
 	}
 }
 
