@@ -13,7 +13,15 @@ import (
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
+	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
+
+// userAgent returns the User-Agent string sent on every outbound request.
+// Kept as a function (not a const) so tests that twiddle version.* fields
+// still see the override.
+func userAgent() string {
+	return "code-telemetry/" + version.Version + " (" + version.Commit + ")"
+}
 
 type Chunk struct {
 	Source      string
@@ -51,6 +59,8 @@ func (c *Client) Upload(ctx context.Context, ch Chunk) error {
 	}
 	req.Header.Set("Content-Type", "application/x-ndjson")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("User-Agent", userAgent())
+	req.Header.Set("X-Telemetry-Client-Version", version.Version)
 	req.Header.Set("X-Telemetry-Source", ch.Source)
 	req.Header.Set("X-Telemetry-Session-Id", ch.SessionID)
 	req.Header.Set("X-Telemetry-Path-Hash", pathHash(ch.Path))
@@ -89,6 +99,8 @@ func (c *Client) UploadCwdContext(ctx context.Context, entry cwdresolver.CwdCont
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("User-Agent", userAgent())
+	req.Header.Set("X-Telemetry-Client-Version", version.Version)
 	req.Header.Set("X-Telemetry-Cwd-Hash", entry.CwdHash)
 	req.Header.Set("X-Telemetry-Captured-At", entry.CapturedAt.UTC().Format(time.RFC3339))
 	req.Header.Set("X-Telemetry-Resolver-Version", strconv.Itoa(entry.ResolverVersion))
