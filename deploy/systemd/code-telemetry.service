@@ -1,0 +1,16 @@
+[Unit]
+Description=Neura Code Telemetry (Claude Code + Codex)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/code-telemetry
+Restart=on-failure
+RestartSec=10s
+
+Environment=CODE_TELEMETRY_CONFIG=%h/.config/code-telemetry/config.json
+EnvironmentFile=-%h/.config/code-telemetry/env
+
+[Install]
+WantedBy=default.target
