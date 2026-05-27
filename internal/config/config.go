@@ -35,6 +35,8 @@ type Config struct {
 
 	CwdResolver CwdResolverConfig `json:"cwd_resolver"`
 
+	Conductor ConductorConfig `json:"conductor"`
+
 	// ExtraSources controls top-level append-only files tailed alongside
 	// the recursive Claude/Codex roots. Defaults are filled in by Load so
 	// existing configs continue to work; setting Disabled=true skips all
@@ -51,6 +53,20 @@ type ExtraSourcesConfig struct {
 	CodexHistoryPath      string `json:"codex_history_path,omitempty"`
 	CodexSessionIndexPath string `json:"codex_session_index_path,omitempty"`
 	Disabled              bool   `json:"disabled,omitempty"`
+}
+
+// ConductorConfig controls the Conductor.app SQLite metadata reader.
+// The reader auto-disables on non-macOS hosts even when Enabled=true
+// because the DB only exists on Mac, so leaving this on by default is
+// safe everywhere. See internal/conductor for details.
+type ConductorConfig struct {
+	Enabled             bool   `json:"enabled"`
+	DBPath              string `json:"db_path,omitempty"`
+	PollMinutes         int    `json:"poll_minutes"`
+	StatePath           string `json:"state_path,omitempty"`
+	UploadEnabled       bool   `json:"upload_enabled"`
+	IncludeDiffComments bool   `json:"include_diff_comments"`
+	IncludeAttachments  bool   `json:"include_attachments"`
 }
 
 // CwdResolverConfig controls the cwd → git context resolver. Defaults are
@@ -113,6 +129,14 @@ func defaults() *Config {
 			UploadEnabled:   true,
 			StatePath:       filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
 		},
+		Conductor: ConductorConfig{
+			Enabled:             true,
+			PollMinutes:         15,
+			UploadEnabled:       true,
+			IncludeAttachments:  true,
+			IncludeDiffComments: false,
+			StatePath:           filepath.Join(userStateDir(), "code-telemetry", "conductor.json"),
+		},
 		ExtraSources: ExtraSourcesConfig{
 			ClaudeHistoryPath:     filepath.Join(home, ".claude", "history.jsonl"),
 			CodexHistoryPath:      filepath.Join(home, ".codex", "history.jsonl"),
@@ -151,6 +175,30 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("CWD_RESOLVER_STATE_PATH"); v != "" {
 		c.CwdResolver.StatePath = v
+	}
+
+	if v := os.Getenv("CONDUCTOR_ENABLED"); v != "" {
+		c.Conductor.Enabled = parseBoolDefault(v, c.Conductor.Enabled)
+	}
+	if v := os.Getenv("CONDUCTOR_UPLOAD_ENABLED"); v != "" {
+		c.Conductor.UploadEnabled = parseBoolDefault(v, c.Conductor.UploadEnabled)
+	}
+	if v := os.Getenv("CONDUCTOR_DB_PATH"); v != "" {
+		c.Conductor.DBPath = v
+	}
+	if v := os.Getenv("CONDUCTOR_STATE_PATH"); v != "" {
+		c.Conductor.StatePath = v
+	}
+	if v := os.Getenv("CONDUCTOR_POLL_MINUTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Conductor.PollMinutes = n
+		}
+	}
+	if v := os.Getenv("CONDUCTOR_INCLUDE_DIFF_COMMENTS"); v != "" {
+		c.Conductor.IncludeDiffComments = parseBoolDefault(v, c.Conductor.IncludeDiffComments)
+	}
+	if v := os.Getenv("CONDUCTOR_INCLUDE_ATTACHMENTS"); v != "" {
+		c.Conductor.IncludeAttachments = parseBoolDefault(v, c.Conductor.IncludeAttachments)
 	}
 }
 
