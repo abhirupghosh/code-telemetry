@@ -142,6 +142,7 @@ func (r *Reader) Start(ctx context.Context) error {
 	// Immediate first poll so we don't make the user wait
 	// PollInterval to see anything happen.
 	r.poll(ctx)
+	r.runCodexCoverageDiagnostic(ctx)
 
 	ticker := time.NewTicker(r.cfg.PollInterval)
 	defer ticker.Stop()
