@@ -78,6 +78,13 @@ type Config struct {
 	// walks looking for recently-modified .jsonl files to extract cwds from.
 	TranscriptRoots []string
 
+	// FlushInterval controls how often the background flusher writes the
+	// state file when entries have been resolved since the last flush.
+	// Coalescing flushes turns N per-entry writes under a startup storm
+	// (hundreds of cwds) into one write per interval, keeping the worker
+	// CPU-bound rather than I/O-bound. Default: 5s.
+	FlushInterval time.Duration
+
 	// gitRunner is injected for tests. Nil means real exec.
 	gitRunner gitRunner
 	// nowFn is injected for tests. Nil means time.Now.
@@ -113,6 +120,9 @@ func New(cfg Config) (*Resolver, error) {
 	}
 	if cfg.GitTimeout <= 0 {
 		cfg.GitTimeout = 5 * time.Second
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = 5 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -160,6 +170,26 @@ func (r *Resolver) Start(ctx context.Context) error {
 	backfill := time.NewTicker(r.cfg.BackfillEvery)
 	defer backfill.Stop()
 
+	// Coalescing flusher: writes the state file at most once per
+	// FlushInterval when there is dirty data. The flusher exits on ctx.Done
+	// and the Start goroutine performs a final flush on shutdown.
+	flushTicker := time.NewTicker(r.cfg.FlushInterval)
+	defer flushTicker.Stop()
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-flushTicker.C:
+				if err := r.state.flush(); err != nil {
+					r.log.Warn("cwdresolver: periodic flush failed", "err", err)
+				}
+			}
+		}
+	}()
+
 	// Kick off one backfill at startup so we catch anything that grew while
 	// the daemon was off.
 	go r.runBackfill(ctx)
@@ -167,7 +197,9 @@ func (r *Resolver) Start(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// Best-effort final flush.
+			// Wait for the flusher to exit before performing the final flush,
+			// otherwise the two could race the state mutex during teardown.
+			<-flusherDone
 			if err := r.state.flush(); err != nil {
 				r.log.Warn("cwdresolver: final flush failed", "err", err)
 			}
@@ -232,11 +264,12 @@ func (r *Resolver) Flush(_ context.Context) error {
 func (r *Resolver) resolveAndShip(ctx context.Context, cwd string) {
 	entry := r.resolveCwd(ctx, cwd)
 	r.state.put(entry.CwdHash, entry)
-	// Persist after every resolution — these are infrequent enough that
-	// the cost is fine, and it means a crash never loses progress.
-	if err := r.state.flush(); err != nil {
-		r.log.Warn("cwdresolver: state flush failed", "err", err)
-	}
+	// NB: flushing is intentionally deferred to the coalescing flusher
+	// goroutine in Start (driven by Config.FlushInterval). Under a startup
+	// storm of hundreds of cwds, per-entry flushes turned this worker
+	// I/O-bound and starved the queueCh (Enqueue dropped via the default
+	// case). The flusher writes at most once per interval, and Start
+	// guarantees a final flush on shutdown.
 	if !r.uploadEnabled() || r.uploaderRef == nil {
 		return
 	}

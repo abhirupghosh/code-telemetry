@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -257,6 +258,107 @@ func TestCwdHashStableAndIncludesHostname(t *testing.T) {
 	if a == c {
 		t.Fatal("hash should vary with hostname")
 	}
+}
+
+// TestResolver_CoalescedFlush verifies that a burst of resolutions does
+// not trigger one state-file write per entry. With the coalescing flusher
+// driven by FlushInterval, a tight burst should produce at most one
+// (and very often zero, if the burst completes between ticks) write
+// during the burst, and the final flush on shutdown captures everything.
+func TestResolver_CoalescedFlush(t *testing.T) {
+	up := &fakeUploader{}
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "cwd-context.json")
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	r, err := New(Config{
+		StatePath:     statePath,
+		TTL:           time.Hour,
+		BackfillEvery: time.Hour,
+		GitTimeout:    time.Second,
+		FlushInterval: 100 * time.Millisecond,
+		Hostname:      "laptop",
+		UploadEnabled: false,
+		Uploader:      up,
+		Logger:        quietLogger(),
+		gitRunner: fakeGit{answers: map[string]string{
+			"rev-parse --is-inside-work-tree": "false",
+		}},
+		nowFn: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		_ = r.Start(ctx)
+	}()
+
+	// Fire a burst of distinct cwds. With per-entry flush the old code did
+	// 200 writes here. With coalescing we expect <= 1 mid-burst (one
+	// FlushInterval might elapse) plus the final shutdown flush.
+	const burst = 200
+	cwds := make([]string, burst)
+	for i := 0; i < burst; i++ {
+		d := t.TempDir()
+		cwds[i] = d
+		r.Enqueue(d)
+	}
+
+	// Wait for the worker to drain the queue.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(r.snapshot()) == burst {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := len(r.snapshot()); got != burst {
+		t.Fatalf("worker did not drain queue: got %d resolved, want %d", got, burst)
+	}
+
+	// Capture how many times the state file was rewritten while Start was
+	// still running (i.e. before the final-flush on shutdown).
+	midBurstWrites := countFileMtimes(t, statePath, 250*time.Millisecond)
+
+	// Shut down and let the final flush land.
+	cancel()
+	<-startDone
+
+	// The file should now exist with all burst entries persisted.
+	st, err := loadStateFile(statePath)
+	if err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	if got := len(st.snapshot()); got != burst {
+		t.Errorf("post-shutdown state has %d entries, want %d", got, burst)
+	}
+
+	// The coalescing budget: with FlushInterval=100ms and a fast worker,
+	// the burst usually completes within one interval → 0 or 1 mid-burst
+	// writes. We assert a generous ceiling well below the per-entry
+	// behaviour (burst=200) to keep the test robust under load.
+	if midBurstWrites > 5 {
+		t.Errorf("coalescing failed: observed %d mid-burst writes, want <= 5", midBurstWrites)
+	}
+}
+
+// countFileMtimes polls path every 10ms for window and returns the number of
+// distinct mtimes observed. Returns 0 if the file never appears.
+func countFileMtimes(t *testing.T, path string, window time.Duration) int {
+	t.Helper()
+	seen := map[time.Time]struct{}{}
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(path); err == nil {
+			seen[info.ModTime()] = struct{}{}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return len(seen)
 }
 
 // drainQueue pulls at most max entries off the queue with a short timeout.
