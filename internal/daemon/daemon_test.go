@@ -133,22 +133,28 @@ func (r *receivedBytes) snapshot() (int64, map[string]int64) {
 }
 
 // TestRun_CatchupCompletesBeforeWatcherStarts is the integration regression
-// test for blocker 2 (catchup vs event-drain race). It pre-populates ONE
-// existing transcript file, starts Run(), then concurrently writes 50
-// additional JSONL events into a NEW file in a NEW subdir created after
-// startup. After cancelling Run, the test asserts the upload sink received
-// every byte from both files — i.e. no events were dropped despite the
-// concurrent write storm during the catchup window.
+// test for blocker 2 (catchup vs event-drain race). To actually exercise
+// the failure mode — w.out (cap 1024) filling during catchup and the
+// kernel coalescing fsnotify events — we pre-populate MANY files so
+// catchup has meaningful wall-time, then during that window spawn a
+// goroutine writing events to a NEW file in a NEW subdir aggressively
+// enough that a 1024-slot buffer would have overflowed in the pre-fix
+// code path.
 //
-// With the bug (catchup running AFTER w.Start) a burst of fsnotify events
-// during catchup would fill the 1024-slot w.out channel, block the watcher
-// goroutine, and let the kernel coalesce events. The watcher's offset-delta
-// recovery hides single-event drops, so this test triggers the failure by
-// writing many small files / events in tight loops to maximise the chance
-// of fsnotify-side coalescing AND by killing the daemon shortly after the
-// write burst — leaving no time for a late catch-up tick. The fix (catchup
-// before w.Start) keeps the watcher channel empty during the walk, so every
-// post-start write fires exactly the events handlePath needs.
+// With the bug (catchup running AFTER w.Start), the burst of Create +
+// Write events from BOTH the pre-populated tree (re-fired as fsnotify
+// learns about them) AND the concurrent writer would saturate w.out;
+// the fsnotify goroutine would block on the send and the kernel would
+// coalesce later events. handlePath's offset-delta recovery masks a
+// single dropped event but cannot recover bytes that never make it past
+// the watcher's buffer at all. The fix (catchup before w.Start) keeps
+// the channel empty during the walk; once Start runs the watcher only
+// needs to ship the delta in already-known files plus the brand-new
+// fresh-project subdir.
+//
+// We assert every byte from every pre-populated file AND the
+// post-startup writer made it to the sink. Per-path map size pins that
+// both classes of file were observed.
 func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 	root := t.TempDir()
 	claudeRoot := filepath.Join(root, "claude-projects")
@@ -156,17 +162,31 @@ func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 		t.Fatalf("mkdir claudeRoot: %v", err)
 	}
 
-	// Pre-populate ONE existing transcript file. catchup must ship its
-	// full body; the file path lives in a subdir that already exists
-	// at daemon-start time so it's covered by addRecursive.
-	existingDir := filepath.Join(claudeRoot, "existing-project")
-	if err := os.MkdirAll(existingDir, 0o755); err != nil {
-		t.Fatalf("mkdir existingDir: %v", err)
-	}
-	existingPath := filepath.Join(existingDir, "existing-session.jsonl")
-	existingBody := []byte(`{"role":"user","content":"hello-from-catchup"}` + "\n")
-	if err := os.WriteFile(existingPath, existingBody, 0o644); err != nil {
-		t.Fatalf("write existing transcript: %v", err)
+	// Pre-populate 120 existing transcript files spread across 4 subdirs
+	// (30 each). 120 > the 1024-slot watcher buffer's headroom once
+	// Create + Write events fan out from the concurrent writer below, so
+	// in the pre-fix ordering this materially stresses the channel.
+	// Each file gets a single line so we know exactly how many bytes
+	// catchup must ship per file.
+	const (
+		preSubdirs    = 4
+		preFilesEach  = 30
+		preTotalFiles = preSubdirs * preFilesEach
+	)
+	var existingTotalBytes int64
+	for s := 0; s < preSubdirs; s++ {
+		subdir := filepath.Join(claudeRoot, fmt.Sprintf("existing-project-%d", s))
+		if err := os.MkdirAll(subdir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", subdir, err)
+		}
+		for i := 0; i < preFilesEach; i++ {
+			p := filepath.Join(subdir, fmt.Sprintf("session-%d.jsonl", i))
+			line := fmt.Sprintf(`{"sub":%d,"idx":%d,"payload":"prepopulated"}`+"\n", s, i)
+			if err := os.WriteFile(p, []byte(line), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			existingTotalBytes += int64(len(line))
+		}
 	}
 
 	sink := newReceivedBytes()
@@ -216,11 +236,16 @@ func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 	runDone := make(chan error, 1)
 	go func() { runDone <- d.Run(ctx) }()
 
-	// Concurrent write storm: a NEW subdir + NEW file with 50 events.
-	// We start immediately after Run launches so writes overlap with both
-	// catchup and watcher startup. Each event is a newline-terminated
-	// JSON object; shipRange only ships up to the last newline so we count
-	// the full byte length as deliverable.
+	// Concurrent write storm: a NEW subdir + NEW file with 200 events,
+	// each followed by a Sync so the kernel surfaces a distinct Write
+	// event per line rather than coalescing into one fat one. The writer
+	// races against Run() — with the fixed ordering catchup completes
+	// first and the watcher sees only the Create + per-event Writes for
+	// fresh-project; with the pre-fix ordering the watcher would already
+	// be running and would have to absorb Create/Write events for all
+	// 120 pre-populated files PLUS the 200 fresh writes through the
+	// 1024-slot buffer, blocking the fsnotify goroutine and coalescing
+	// events at the kernel level.
 	newDir := filepath.Join(claudeRoot, "fresh-project")
 	if err := os.MkdirAll(newDir, 0o755); err != nil {
 		cancel()
@@ -232,7 +257,7 @@ func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 		cancel()
 		t.Fatalf("create new transcript: %v", err)
 	}
-	const events = 50
+	const events = 200
 	var newBytes int64
 	for i := 0; i < events; i++ {
 		line := fmt.Sprintf(`{"seq":%d,"payload":"event-%s"}`+"\n", i, strconv.Itoa(i))
@@ -243,28 +268,23 @@ func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 			t.Fatalf("write event %d: %v", i, werr)
 		}
 		newBytes += int64(n)
-		// Sync periodically so the kernel surfaces multiple distinct
-		// fsnotify Write events rather than one big coalesced burst.
-		if i%5 == 0 {
-			_ = f.Sync()
-		}
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		cancel()
-		t.Fatalf("final sync: %v", err)
+		// Sync after every write so each line generates its own fsnotify
+		// event — maximises pressure on the watcher's buffer.
+		_ = f.Sync()
 	}
 	if err := f.Close(); err != nil {
 		cancel()
 		t.Fatalf("close new transcript: %v", err)
 	}
 
-	// Wait long enough for the watcher's 250ms debounce + ship round-trip.
-	// 3s is generous and stable on a loaded CI box; the test isn't latency
-	// sensitive — it just needs catchup + at least one debounced write event
-	// to land before we tear the daemon down.
-	expected := int64(len(existingBody)) + newBytes
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait for everything to land. We expect every byte from all 120
+	// pre-populated files (via catchup) plus every byte from the
+	// fresh-project burst (via watcher events on the new subdir). 6s
+	// gives generous headroom on a busy CI box; the test isn't latency
+	// sensitive — it just needs both classes of bytes accounted for
+	// before we tear the daemon down.
+	expected := existingTotalBytes + newBytes
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		got, _ := sink.snapshot()
 		if got >= expected {
@@ -282,10 +302,12 @@ func TestRun_CatchupCompletesBeforeWatcherStarts(t *testing.T) {
 
 	got, perPath := sink.snapshot()
 	if got != expected {
-		t.Fatalf("dropped bytes: shipped %d, expected %d (per-path=%v)", got, expected, perPath)
+		t.Fatalf("dropped bytes: shipped %d, expected %d (delta=%d, per-path count=%d)",
+			got, expected, expected-got, len(perPath))
 	}
-	if len(perPath) != 2 {
-		t.Fatalf("expected uploads from 2 distinct paths, got %d: %v", len(perPath), perPath)
+	// 120 pre-populated files + 1 fresh-project file = 121 distinct paths.
+	if len(perPath) != preTotalFiles+1 {
+		t.Fatalf("expected uploads from %d distinct paths, got %d", preTotalFiles+1, len(perPath))
 	}
 }
 
