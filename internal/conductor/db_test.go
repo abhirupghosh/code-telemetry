@@ -335,6 +335,14 @@ func TestTruncate(t *testing.T) {
 	}
 }
 
+// openRW is a test helper for mutating the seeded DB after the reader
+// has opened it read-only (e.g. simulating a Conductor write between
+// polls).
+func openRW(t *testing.T, dbPath string) (*sql.DB, error) {
+	t.Helper()
+	return sql.Open("sqlite", dbPath)
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
