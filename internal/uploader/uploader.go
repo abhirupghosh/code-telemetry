@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 )
 
 type Chunk struct {
@@ -63,6 +66,49 @@ func (c *Client) Upload(ctx context.Context, ch Chunk) error {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("upload %s [%d-%d]: %s: %s",
 			ch.SessionID, ch.OffsetStart, ch.OffsetEnd, resp.Status, body)
+	}
+	io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// UploadCwdContext ships a single resolved cwd entry to Neura. The status
+// code is translated into typed errors so the resolver can apply policy:
+//
+//	404            → cwdresolver.EndpointNotFoundError (degrade to local-only)
+//	other 4xx      → cwdresolver.PermanentUploadError  (log, don't retry)
+//	5xx / network  → plain error                       (retry on next backfill)
+func (c *Client) UploadCwdContext(ctx context.Context, entry cwdresolver.CwdContextEntry) error {
+	url := c.baseURL + "/api/telemetry/cwd-context"
+	body, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("X-Telemetry-Cwd-Hash", entry.CwdHash)
+	req.Header.Set("X-Telemetry-Captured-At", entry.CapturedAt.UTC().Format(time.RFC3339))
+	req.Header.Set("X-Telemetry-Resolver-Version", strconv.Itoa(entry.ResolverVersion))
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		io.Copy(io.Discard, resp.Body)
+		return cwdresolver.EndpointNotFoundError{URL: url}
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return cwdresolver.PermanentUploadError{Status: resp.StatusCode, Body: string(buf)}
+	}
+	if resp.StatusCode >= 300 {
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("upload cwd-context: %s: %s", resp.Status, buf)
 	}
 	io.Copy(io.Discard, resp.Body)
 	return nil
