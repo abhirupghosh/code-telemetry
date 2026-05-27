@@ -497,3 +497,62 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// TestSplitLinkedIDs_JSONArray exercises the canonical JSON-array form
+// Conductor writes. encoding/json handles it correctly without the
+// brittle bracket/quote stripping the fallback path uses.
+func TestSplitLinkedIDs_JSONArray(t *testing.T) {
+	got := splitLinkedIDs(`["abc","def"]`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(JSON array) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_JSONWithSpaces verifies that whitespace inside the
+// JSON array is tolerated (encoding/json ignores it).
+func TestSplitLinkedIDs_JSONWithSpaces(t *testing.T) {
+	got := splitLinkedIDs(`[ "abc" , "def" ]`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(JSON w/ spaces) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_CommaFallback verifies that a non-JSON comma list
+// still parses via the fallback path.
+func TestSplitLinkedIDs_CommaFallback(t *testing.T) {
+	got := splitLinkedIDs(`abc,def`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(comma) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_MalformedJSONFallsThrough verifies that a
+// bracketed-but-broken input doesn't crash — the JSON parse fails and
+// we fall through to the defensive comma split. We don't assert on the
+// exact contents (the fallback is best-effort), only that we return
+// without panicking and produce *some* slice.
+func TestSplitLinkedIDs_MalformedJSONFallsThrough(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("splitLinkedIDs panicked on malformed JSON: %v", r)
+		}
+	}()
+	got := splitLinkedIDs(`[a"b,c]`)
+	// Whatever the fallback returns, it must be a deterministic slice
+	// (or nil). The key invariant is "does not crash".
+	_ = got
+}
+
+// TestSplitLinkedIDs_Empty verifies both empty-string and empty-array
+// inputs return nil so the JSON field is omitted.
+func TestSplitLinkedIDs_Empty(t *testing.T) {
+	if got := splitLinkedIDs(""); got != nil {
+		t.Errorf("splitLinkedIDs(\"\") = %v, want nil", got)
+	}
+	if got := splitLinkedIDs("[]"); got != nil {
+		t.Errorf("splitLinkedIDs(\"[]\") = %v, want nil", got)
+	}
+}

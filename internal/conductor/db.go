@@ -30,6 +30,7 @@ package conductor
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -368,18 +369,38 @@ func truncate(s string, limit int) string {
 	return s[:offset]
 }
 
-// splitLinkedIDs parses Conductor's `linked_workspace_ids` column. The DB
-// stores it as either a comma-separated list or a JSON array; we accept
-// both by stripping JSON brackets/quotes and splitting on comma. Empty
-// input → nil so the JSON field is omitted entirely.
+// splitLinkedIDs parses Conductor's `linked_workspace_ids` column. The
+// canonical form Conductor writes today is a JSON array (e.g.
+// `["w2","w3"]`), so we try `encoding/json` first — that handles quoted
+// commas, embedded whitespace, and any future escaping rules correctly.
+// If JSON parsing fails (truncated value, unexpected variant), we fall
+// back to a tolerant comma-split that strips brackets/quotes/spaces.
+// Empty input → nil so the JSON field is omitted entirely.
 func splitLinkedIDs(s string) []string {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "[]" || s == "null" {
 		return nil
 	}
+	// Try the canonical JSON-array form first.
+	if strings.HasPrefix(s, "[") {
+		var arr []string
+		if err := json.Unmarshal([]byte(s), &arr); err == nil {
+			out := make([]string, 0, len(arr))
+			for _, v := range arr {
+				v = strings.TrimSpace(v)
+				if v != "" {
+					out = append(out, v)
+				}
+			}
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+	}
+	// Defensive fallback: comma-split for unknown / malformed variants.
 	// Strip a leading '[' and trailing ']' if present, plus internal
-	// quotes / spaces. We do not parse JSON proper to keep this
-	// dependency-free and tolerant of whatever Conductor wrote.
+	// quotes / spaces.
 	s = strings.TrimPrefix(s, "[")
 	s = strings.TrimSuffix(s, "]")
 	parts := strings.Split(s, ",")
