@@ -33,6 +33,11 @@ type Daemon struct {
 	conduct  *conductor.Reader
 
 	flushOnce sync.Once
+	// wg tracks background goroutines launched in Run (cwd resolver,
+	// conductor reader). Run waits on this — with a bounded deadline — on
+	// shutdown so the daemon doesn't return while those readers are still
+	// touching their state files or uploader.
+	wg sync.WaitGroup
 }
 
 // inodeOfFn is a thin test seam over inodeOf so tests can simulate
@@ -40,6 +45,16 @@ type Daemon struct {
 // some NFS configs, future non-Linux backends). Production callers
 // must not reassign it outside tests.
 var inodeOfFn = inodeOf
+
+// shutdownGoroutineDeadline bounds how long Run waits for background
+// goroutines (resolver, conductor) to finish after ctx cancel. A stuck
+// reader must not block daemon shutdown forever.
+const shutdownGoroutineDeadline = 5 * time.Second
+
+// runExtraGoroutines is nil in production. Tests can set it to inject
+// additional goroutines into d.wg (e.g. to verify Run waits on shutdown)
+// without forcing concrete resolver/conductor types to become interfaces.
+var runExtraGoroutines func(d *Daemon, ctx context.Context)
 
 func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	store, err := state.Open(cfg.StatePath)
@@ -176,18 +191,30 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer w.Close()
 
 	if d.resolver != nil {
+		d.wg.Add(1)
 		go func() {
+			defer d.wg.Done()
 			if err := d.resolver.Start(ctx); err != nil {
 				d.log.Warn("cwd resolver exited", "err", err)
 			}
 		}()
 	}
 	if d.conduct != nil {
+		d.wg.Add(1)
 		go func() {
+			defer d.wg.Done()
 			if err := d.conduct.Start(ctx); err != nil {
 				d.log.Warn("conductor reader exited", "err", err)
 			}
 		}()
+	}
+
+	// Test seam: lets tests inject extra goroutines into d.wg so they can
+	// assert Run's shutdown wait behaviour without constructing a real
+	// cwdresolver/conductor (both of which are concrete types and would
+	// otherwise require cross-package interface refactors to mock).
+	if runExtraGoroutines != nil {
+		runExtraGoroutines(d, ctx)
 	}
 
 	// Run catchup BEFORE starting the watcher. If the watcher were started
@@ -242,6 +269,21 @@ func (d *Daemon) Run(ctx context.Context) error {
 					cancel()
 				}
 			})
+			// Wait for background goroutines (resolver, conductor) to exit
+			// before returning. Bounded by shutdownGoroutineDeadline so a
+			// stuck reader can't hang shutdown forever — a leaked goroutine
+			// is preferable to a wedged daemon process during systemd stop.
+			done := make(chan struct{})
+			go func() {
+				d.wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(shutdownGoroutineDeadline):
+				d.log.Warn("background goroutines did not exit before deadline",
+					"deadline", shutdownGoroutineDeadline)
+			}
 			return nil
 		case <-flushTicker.C:
 			if err := d.store.Flush(); err != nil {

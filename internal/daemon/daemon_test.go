@@ -494,3 +494,61 @@ func TestHandlePath_ResumesFromZero_WhenInodeUnavailable(t *testing.T) {
 			len(body), total)
 	}
 }
+
+// TestRun_WaitsForBackgroundGoroutines verifies that Run waits on its
+// WaitGroup before returning. Uses the runExtraGoroutines test seam
+// to inject a goroutine that blocks on ctx.Done() and then sleeps
+// briefly — Run must not return until that goroutine finishes (or
+// the shutdownGoroutineDeadline elapses, which we don't hit here).
+func TestRun_WaitsForBackgroundGoroutines(t *testing.T) {
+	claudeRoot := t.TempDir()
+	// Seed at least one file so Run doesn't bail out with "no source
+	// roots present on this machine".
+	if err := os.WriteFile(filepath.Join(claudeRoot, "s.jsonl"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	d, _, teardown := newSinkDaemon(t, claudeRoot)
+	defer teardown()
+
+	const blockDuration = 300 * time.Millisecond
+	goroutineExited := make(chan time.Time, 1)
+	runExtraGoroutines = func(d *Daemon, ctx context.Context) {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			<-ctx.Done()
+			time.Sleep(blockDuration)
+			goroutineExited <- time.Now()
+		}()
+	}
+	defer func() { runExtraGoroutines = nil }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runReturned := make(chan time.Time, 1)
+	go func() {
+		_ = d.Run(ctx)
+		runReturned <- time.Now()
+	}()
+
+	// Let Run reach the select loop, then cancel.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	var exitTime, returnTime time.Time
+	select {
+	case exitTime = <-goroutineExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("injected goroutine never exited")
+	}
+	select {
+	case returnTime = <-runReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after goroutine exit")
+	}
+
+	if returnTime.Before(exitTime) {
+		t.Fatalf("Run returned before background goroutine exited: run=%v, goroutine=%v",
+			returnTime, exitTime)
+	}
+}
