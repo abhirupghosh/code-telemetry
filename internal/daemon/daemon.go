@@ -64,18 +64,26 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 }
 
 // buildSources assembles the source list from config. Extra (top-level)
-// history files come from the user's home dir; tests can override the
-// roots via cfg.ClaudeRoot / cfg.CodexRoot.
+// history files come from cfg.ExtraSources rather than being hardcoded,
+// so test deploys can scope down what gets shipped. Disabled=true or an
+// empty path means skip that single file.
 func buildSources(cfg *config.Config) []sources.Source {
-	home, _ := os.UserHomeDir()
+	extras := cfg.ExtraSources
+	var claudeFiles, codexFiles []string
+	if !extras.Disabled {
+		if extras.ClaudeHistoryPath != "" {
+			claudeFiles = append(claudeFiles, extras.ClaudeHistoryPath)
+		}
+		if extras.CodexHistoryPath != "" {
+			codexFiles = append(codexFiles, extras.CodexHistoryPath)
+		}
+		if extras.CodexSessionIndexPath != "" {
+			codexFiles = append(codexFiles, extras.CodexSessionIndexPath)
+		}
+	}
 	return []sources.Source{
-		{Name: "claude", Root: cfg.ClaudeRoot, Files: []string{
-			filepath.Join(home, ".claude", "history.jsonl"),
-		}},
-		{Name: "codex", Root: cfg.CodexRoot, Files: []string{
-			filepath.Join(home, ".codex", "history.jsonl"),
-			filepath.Join(home, ".codex", "session_index.jsonl"),
-		}},
+		{Name: "claude", Root: cfg.ClaudeRoot, Files: claudeFiles},
+		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
 	}
 }
 

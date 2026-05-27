@@ -34,6 +34,23 @@ type Config struct {
 	SnapshotIntervalS int           `json:"snapshot_interval_seconds"`
 
 	CwdResolver CwdResolverConfig `json:"cwd_resolver"`
+
+	// ExtraSources controls top-level append-only files tailed alongside
+	// the recursive Claude/Codex roots. Defaults are filled in by Load so
+	// existing configs continue to work; setting Disabled=true skips all
+	// extras (useful for test deploys that shouldn't ship real history).
+	ExtraSources ExtraSourcesConfig `json:"extra_sources"`
+}
+
+// ExtraSourcesConfig pins the paths of the top-level history / index
+// JSONL files that the daemon tails in addition to the recursive
+// session roots. Empty paths skip that single source; Disabled=true
+// skips all three.
+type ExtraSourcesConfig struct {
+	ClaudeHistoryPath     string `json:"claude_history_path,omitempty"`
+	CodexHistoryPath      string `json:"codex_history_path,omitempty"`
+	CodexSessionIndexPath string `json:"codex_session_index_path,omitempty"`
+	Disabled              bool   `json:"disabled,omitempty"`
 }
 
 // CwdResolverConfig controls the cwd → git context resolver. Defaults are
@@ -95,6 +112,11 @@ func defaults() *Config {
 			GitTimeoutS:     5,
 			UploadEnabled:   true,
 			StatePath:       filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
+		},
+		ExtraSources: ExtraSourcesConfig{
+			ClaudeHistoryPath:     filepath.Join(home, ".claude", "history.jsonl"),
+			CodexHistoryPath:      filepath.Join(home, ".codex", "history.jsonl"),
+			CodexSessionIndexPath: filepath.Join(home, ".codex", "session_index.jsonl"),
 		},
 	}
 }
