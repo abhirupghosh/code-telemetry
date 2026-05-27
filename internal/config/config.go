@@ -1,0 +1,98 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	NeuraBaseURL    string        `json:"neura_base_url"`
+	APIKey          string        `json:"api_key"`
+	ClaudeRoot      string        `json:"claude_root"`
+	CodexRoot       string        `json:"codex_root"`
+	StatePath       string        `json:"state_path"`
+	UploadInterval  time.Duration `json:"-"`
+	UploadIntervalS int           `json:"upload_interval_seconds"`
+	MaxBatchBytes   int           `json:"max_batch_bytes"`
+	HTTPTimeout     time.Duration `json:"-"`
+	HTTPTimeoutS    int           `json:"http_timeout_seconds"`
+
+	// Codex stores event-level telemetry in ~/.codex/logs_2.sqlite. We tail
+	// the `logs` table by autoincrement id and ship new rows as JSONL chunks
+	// through the same endpoint as transcripts.
+	CodexSQLitePath  string        `json:"codex_sqlite_path"`
+	SQLPollInterval  time.Duration `json:"-"`
+	SQLPollIntervalS int           `json:"sql_poll_interval_seconds"`
+}
+
+func Load() (*Config, error) {
+	c := defaults()
+
+	path := os.Getenv("CODE_TELEMETRY_CONFIG")
+	if path == "" {
+		path = filepath.Join(userConfigDir(), "code-telemetry", "config.json")
+	}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, c); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	applyEnv(c)
+	c.UploadInterval = time.Duration(c.UploadIntervalS) * time.Second
+	c.HTTPTimeout = time.Duration(c.HTTPTimeoutS) * time.Second
+
+	if c.NeuraBaseURL == "" {
+		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
+	}
+	if c.APIKey == "" {
+		return nil, errors.New("api_key required (CODE_TELEMETRY_API_KEY)")
+	}
+	c.NeuraBaseURL = strings.TrimRight(c.NeuraBaseURL, "/")
+	return c, nil
+}
+
+func defaults() *Config {
+	home, _ := os.UserHomeDir()
+	return &Config{
+		ClaudeRoot:      filepath.Join(home, ".claude", "projects"),
+		CodexRoot:       filepath.Join(home, ".codex", "sessions"),
+		CodexSQLitePath: filepath.Join(home, ".codex", "logs_2.sqlite"),
+		StatePath:       filepath.Join(userStateDir(), "code-telemetry", "state.json"),
+		UploadIntervalS: 5,
+		HTTPTimeoutS:    30,
+		MaxBatchBytes:   4 * 1024 * 1024,
+	}
+}
+
+func applyEnv(c *Config) {
+	if v := os.Getenv("CODE_TELEMETRY_NEURA_URL"); v != "" {
+		c.NeuraBaseURL = v
+	}
+	if v := os.Getenv("CODE_TELEMETRY_API_KEY"); v != "" {
+		c.APIKey = v
+	}
+}
+
+func userConfigDir() string {
+	if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config")
+}
+
+func userStateDir() string {
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state")
+}
