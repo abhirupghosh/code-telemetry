@@ -235,6 +235,7 @@ func querySessions(ctx context.Context, db *sql.DB, after time.Time, opts QueryO
 		LEFT JOIN workspaces w ON s.workspace_id = w.id
 		LEFT JOIN repos r ON w.repository_id = r.id
 		WHERE s.last_user_message_at IS NOT NULL
+		  AND s.last_user_message_at <> ''
 		  AND s.last_user_message_at > ?
 		ORDER BY s.last_user_message_at ASC`)
 
@@ -333,6 +334,7 @@ func countRecentCodexSessions(ctx context.Context, db *sql.DB, since time.Time) 
 	q := `SELECT COUNT(1) FROM sessions
 	      WHERE agent_type = 'codex'
 	        AND last_user_message_at IS NOT NULL
+	        AND last_user_message_at <> ''
 	        AND last_user_message_at > ?`
 	row := db.QueryRowContext(ctx, q, since.UTC().Format(time.RFC3339Nano))
 	var n int

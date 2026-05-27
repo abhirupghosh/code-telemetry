@@ -362,6 +362,94 @@ func TestSplitLinkedIDs(t *testing.T) {
 	}
 }
 
+// TestSplitLinkedIDs_JSONArray exercises the canonical JSON-array form
+// Conductor writes. encoding/json handles it correctly without the
+// brittle bracket/quote stripping the fallback path uses.
+func TestSplitLinkedIDs_JSONArray(t *testing.T) {
+	got := splitLinkedIDs(`["abc","def"]`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(JSON array) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_JSONWithSpaces verifies that whitespace inside the
+// JSON array is tolerated (encoding/json ignores it).
+func TestSplitLinkedIDs_JSONWithSpaces(t *testing.T) {
+	got := splitLinkedIDs(`[ "abc" , "def" ]`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(JSON w/ spaces) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_CommaFallback verifies that a non-JSON comma list
+// still parses via the fallback path.
+func TestSplitLinkedIDs_CommaFallback(t *testing.T) {
+	got := splitLinkedIDs(`abc,def`)
+	want := []string{"abc", "def"}
+	if !equalStrings(got, want) {
+		t.Errorf("splitLinkedIDs(comma) = %v, want %v", got, want)
+	}
+}
+
+// TestSplitLinkedIDs_MalformedJSONFallsThrough verifies that a
+// bracketed-but-broken input doesn't crash — the JSON parse fails and
+// we fall through to the defensive comma split. We don't assert on the
+// exact contents (the fallback is best-effort), only that we return
+// without panicking and produce *some* slice.
+func TestSplitLinkedIDs_MalformedJSONFallsThrough(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("splitLinkedIDs panicked on malformed JSON: %v", r)
+		}
+	}()
+	got := splitLinkedIDs(`[a"b,c]`)
+	// Whatever the fallback returns, it must be a deterministic slice
+	// (or nil). The key invariant is "does not crash".
+	_ = got
+}
+
+// TestSplitLinkedIDs_Empty verifies both empty-string and empty-array
+// inputs return nil so the JSON field is omitted.
+func TestSplitLinkedIDs_Empty(t *testing.T) {
+	if got := splitLinkedIDs(""); got != nil {
+		t.Errorf("splitLinkedIDs(\"\") = %v, want nil", got)
+	}
+	if got := splitLinkedIDs("[]"); got != nil {
+		t.Errorf("splitLinkedIDs(\"[]\") = %v, want nil", got)
+	}
+}
+
+// TestQuerySessions_SkipsEmptyStringTimestamps proves the SQL filter's
+// empty-string guard (added alongside IS NOT NULL) excludes sessions
+// whose last_user_message_at column was written as "" rather than NULL.
+// An empty-string timestamp would otherwise sort BEFORE any real
+// watermark and re-emit endlessly.
+func TestQuerySessions_SkipsEmptyStringTimestamps(t *testing.T) {
+	dbPath := makeTestDB(t)
+	// Seed one valid row and one with an empty-string timestamp.
+	seedRow(t, dbPath, "sess-ok", "uuid-ok", "claude", "2026-05-27T10:00:00Z")
+	seedRow(t, dbPath, "sess-empty", "uuid-empty", "claude", "")
+
+	db, err := openReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	rows, err := querySessions(context.Background(), db, time.Time{}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1 (empty-timestamp row must be filtered)", len(rows))
+	}
+	if rows[0].ClaudeSessionID != "uuid-ok" {
+		t.Errorf("got %q, want uuid-ok", rows[0].ClaudeSessionID)
+	}
+}
+
 func TestParseTimeTolerant(t *testing.T) {
 	if got := parseTimeTolerant(""); !got.IsZero() {
 		t.Errorf("empty → %v, want zero", got)
@@ -496,63 +584,4 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-// TestSplitLinkedIDs_JSONArray exercises the canonical JSON-array form
-// Conductor writes. encoding/json handles it correctly without the
-// brittle bracket/quote stripping the fallback path uses.
-func TestSplitLinkedIDs_JSONArray(t *testing.T) {
-	got := splitLinkedIDs(`["abc","def"]`)
-	want := []string{"abc", "def"}
-	if !equalStrings(got, want) {
-		t.Errorf("splitLinkedIDs(JSON array) = %v, want %v", got, want)
-	}
-}
-
-// TestSplitLinkedIDs_JSONWithSpaces verifies that whitespace inside the
-// JSON array is tolerated (encoding/json ignores it).
-func TestSplitLinkedIDs_JSONWithSpaces(t *testing.T) {
-	got := splitLinkedIDs(`[ "abc" , "def" ]`)
-	want := []string{"abc", "def"}
-	if !equalStrings(got, want) {
-		t.Errorf("splitLinkedIDs(JSON w/ spaces) = %v, want %v", got, want)
-	}
-}
-
-// TestSplitLinkedIDs_CommaFallback verifies that a non-JSON comma list
-// still parses via the fallback path.
-func TestSplitLinkedIDs_CommaFallback(t *testing.T) {
-	got := splitLinkedIDs(`abc,def`)
-	want := []string{"abc", "def"}
-	if !equalStrings(got, want) {
-		t.Errorf("splitLinkedIDs(comma) = %v, want %v", got, want)
-	}
-}
-
-// TestSplitLinkedIDs_MalformedJSONFallsThrough verifies that a
-// bracketed-but-broken input doesn't crash — the JSON parse fails and
-// we fall through to the defensive comma split. We don't assert on the
-// exact contents (the fallback is best-effort), only that we return
-// without panicking and produce *some* slice.
-func TestSplitLinkedIDs_MalformedJSONFallsThrough(t *testing.T) {
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("splitLinkedIDs panicked on malformed JSON: %v", r)
-		}
-	}()
-	got := splitLinkedIDs(`[a"b,c]`)
-	// Whatever the fallback returns, it must be a deterministic slice
-	// (or nil). The key invariant is "does not crash".
-	_ = got
-}
-
-// TestSplitLinkedIDs_Empty verifies both empty-string and empty-array
-// inputs return nil so the JSON field is omitted.
-func TestSplitLinkedIDs_Empty(t *testing.T) {
-	if got := splitLinkedIDs(""); got != nil {
-		t.Errorf("splitLinkedIDs(\"\") = %v, want nil", got)
-	}
-	if got := splitLinkedIDs("[]"); got != nil {
-		t.Errorf("splitLinkedIDs(\"[]\") = %v, want nil", got)
-	}
 }
