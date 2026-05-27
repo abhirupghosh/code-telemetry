@@ -47,6 +47,27 @@ re-ship and inode reuse never confuses the tailer. The cwd resolver
 maintains a TTL'd map of cwd → resolved-git-context and re-probes only
 when the entry expires.
 
+## Conductor enrichment (macOS only)
+
+On Macs where [Conductor.app](https://conductor.build) is installed,
+the daemon also polls Conductor's local SQLite database for
+per-session and per-workspace metadata that the raw JSONL transcripts
+don't have — PR title, branch, manual / derived status, attachment
+counts, the authoritative repo remote URL, the session's claude
+model + permission mode + effort. One record per session whose
+`last_user_message_at` has advanced since the last poll (default 15
+minutes), shipped to `/api/telemetry/conductor-session-meta` keyed by
+`claude_session_id` (the JSONL filename, so it stitches cleanly to the
+bytes the file tailer already ships).
+
+The reader auto-disables on non-macOS hosts and when the DB isn't
+present, so the same binary ships everywhere. Chat content is never
+read from the DB — that already lives in JSONL.
+
+See [`docs/conductor-reader.md`](docs/conductor-reader.md) for the
+wire format, config knobs, idempotency model, and the
+codex-coverage diagnostic.
+
 ## Install
 
 The supported install path is the bundled script + systemd `--user` unit:
@@ -146,6 +167,11 @@ Stops + disables the systemd unit, removes the binary, unit file, and
 | `cwd_resolver.backfill_minutes`      | `15`                                         | Background re-probe cadence.                                |
 | `cwd_resolver.git_timeout_seconds`   | `5`                                          | Per `git` invocation.                                       |
 | `cwd_resolver.upload_enabled`        | `true`                                       | `false` keeps local state but skips the POST.               |
+| `conductor.enabled`                  | `true`                                       | Or `CONDUCTOR_ENABLED`. Auto-off on non-macOS.              |
+| `conductor.poll_minutes`             | `15`                                         | Cadence of the SQLite read.                                 |
+| `conductor.upload_enabled`           | `true`                                       | `false` keeps state local.                                  |
+| `conductor.include_attachments`      | `true`                                       | Adds an `attachment_count` per row (cheap subquery).        |
+| `conductor.include_diff_comments`    | `false`                                      | Heavier; off by default.                                    |
 | `extra_sources.claude_history_path`  | `~/.claude/history.jsonl`                    | Set to `""` to skip; `disabled=true` skips all three.       |
 | `extra_sources.codex_history_path`   | `~/.codex/history.jsonl`                     |                                                             |
 | `extra_sources.codex_session_index_path` | `~/.codex/session_index.jsonl`           |                                                             |
