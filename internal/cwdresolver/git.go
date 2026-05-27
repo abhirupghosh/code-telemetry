@@ -55,10 +55,13 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 			entry.RepoSlug = slug
 		}
 	}
-	if branch, _ := g.run(ctx, timeout, cwd, "rev-parse", "--abbrev-ref", "HEAD"); branch != "" {
+	// rev-parse on a freshly-`git init`-ed repo with no commits returns
+	// "HEAD" to stdout *and* a non-zero exit. Skip the assignment when git
+	// errored so we don't persist a literal "HEAD" as branch or commit.
+	if branch, err := g.run(ctx, timeout, cwd, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && branch != "" && branch != "HEAD" {
 		entry.Branch = branch
 	}
-	if commit, _ := g.run(ctx, timeout, cwd, "rev-parse", "HEAD"); commit != "" {
+	if commit, err := g.run(ctx, timeout, cwd, "rev-parse", "HEAD"); err == nil && commit != "" {
 		entry.Commit = commit
 	}
 }
