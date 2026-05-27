@@ -215,6 +215,30 @@ func (r *Resolver) Start(ctx context.Context) error {
 // Enqueue submits a cwd for resolution. Non-blocking — hot duplicates are
 // dropped immediately, and a full queue silently drops to avoid blocking
 // the caller (the periodic backfill will catch the miss).
+//
+// TTL TOCTOU note: the state.get + hot.mark + channel send sequence is not
+// atomic, so two concurrent Enqueue(cwd) calls can both pass the TTL check
+// and both push the same cwd onto the queue. We deliberately do NOT widen
+// the state mutex to cover this race because:
+//
+//  1. It is benign. The downstream resolveAndShip is idempotent for a given
+//     cwd_hash — duplicate resolutions overwrite the same map slot with the
+//     same answer. The only cost is one extra git probe + (if configured)
+//     one extra upload, both of which are cheap and rare.
+//  2. The hot cache makes the window vanishingly small. After the first
+//     successful mark(), every subsequent Enqueue(cwd) within hotCacheTTL
+//     short-circuits at hot.seen() before reaching the TTL check at all.
+//     The race requires two callers to interleave in the few microseconds
+//     between the first hot.seen() returning false and the first hot.mark()
+//     completing — and the worst case is still just a duplicate enqueue, not
+//     a state-file corruption or lost update.
+//  3. Holding the state mutex across the channel send would serialise all
+//     enqueues on a single lock and re-create the I/O coupling we just
+//     removed in the coalescing-flush fix.
+//
+// If this assumption ever changes (e.g. resolveAndShip becomes non-idempotent
+// or uploads carry side effects), atomically check-and-mark under the state
+// mutex here.
 func (r *Resolver) Enqueue(cwd string) {
 	if cwd == "" {
 		return
