@@ -24,18 +24,37 @@ IOSchedulingClass=idle
 
 # Environment: a stable config path + optional env file for the API key.
 # The leading "-" on EnvironmentFile makes it optional (no failure if absent).
+# The env file lives under ~/.config/code-telemetry, which is exposed read-only
+# via BindReadOnlyPaths= below so this lookup still resolves under the tmpfs.
 Environment=CODE_TELEMETRY_CONFIG=%h/.config/code-telemetry/config.json
 EnvironmentFile=-%h/.config/code-telemetry/env
 
-# Sandboxing. ProtectSystem=strict makes the entire filesystem read-only except
-# for the directories listed in ReadWritePaths. We need write access only to
-# the state dir and the user cache dir; ~/.claude and ~/.codex are read-only
-# sources and remain readable by default.
+# Sandboxing.
+#
+# We used to rely on `ProtectHome=read-only` + `ReadWritePaths=` to punch holes
+# for the daemon's state and cache dirs. On systemd < 247 that combination is
+# unreliable: ReadWritePaths= didn't always re-mount sub-paths rw under a
+# read-only home, and first-boot would fail with EROFS on some Neura laptops.
+#
+# Instead we mount a tmpfs over /home (so nothing under $HOME is visible by
+# default) and explicitly bind-mount the few paths the daemon needs. This is
+# stable on systemd >= 247 (Ubuntu 22.04+, Debian 12+, Fedora 35+).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry %t
+ProtectHome=tmpfs
+
+# Read-only inputs: transcript sources + config.
+BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
+
+# Read-write outputs: durable state DB + cache. These dirs MUST exist before
+# the unit starts (scripts/install.sh creates them); otherwise the bind mount
+# fails and the unit refuses to start.
+BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
+
+# ProtectSystem=strict makes /usr, /boot, /etc read-only; keep the runtime dir
+# (%t = $XDG_RUNTIME_DIR) writable in case the daemon ever needs a socket there.
+ReadWritePaths=%t
 
 # Logging: route everything to the journal with a stable identifier so
 # `journalctl --user -u code-telemetry -f` is the single source of truth.
