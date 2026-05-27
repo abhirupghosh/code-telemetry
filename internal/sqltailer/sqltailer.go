@@ -1,7 +1,9 @@
 // Package sqltailer ships rows from an append-only SQLite table as JSONL
-// chunks via the same endpoint as transcript files. Each batch covers a
-// half-open [first_id, last_id+1) range, so re-sending a batch lands on the
-// same S3 key and is naturally idempotent.
+// chunks via the same endpoint as transcript files. Each batch reports a
+// (prev_max_id, max_id] range via the upload's OffsetStart/OffsetEnd
+// headers, where prev_max_id is the persisted high-watermark before the
+// batch ran and max_id is the largest id observed in the batch. Re-sending
+// a batch lands on the same S3 key and is naturally idempotent.
 package sqltailer
 
 import (
@@ -153,12 +155,12 @@ func (t *Tailer) readBatch(ctx context.Context, afterID int64) (rows []map[strin
 		}
 		switch v := vals[idIdx].(type) {
 		case int64:
-			if v+1 > lastSeen {
-				lastSeen = v + 1
+			if v > lastSeen {
+				lastSeen = v
 			}
 		case int:
-			if int64(v)+1 > lastSeen {
-				lastSeen = int64(v) + 1
+			if int64(v) > lastSeen {
+				lastSeen = int64(v)
 			}
 		}
 		rows = append(rows, row)
