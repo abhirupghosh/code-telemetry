@@ -1,16 +1,47 @@
 [Unit]
 Description=Neura Code Telemetry (Claude Code + Codex)
+Documentation=https://github.com/abhirupghosh/code-telemetry
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/code-telemetry
+
+# Restart policy: small bursts of failures are forgiven, sustained failure stops.
 Restart=on-failure
 RestartSec=10s
+StartLimitBurst=5
+StartLimitIntervalSec=120
 
+# Resource ceilings. The daemon is mostly idle; these are belt + suspenders so a
+# runaway upload or backfill loop can't eat the laptop.
+MemoryHigh=200M
+MemoryMax=400M
+LimitNOFILE=8192
+Nice=10
+IOSchedulingClass=idle
+
+# Environment: a stable config path + optional env file for the API key.
+# The leading "-" on EnvironmentFile makes it optional (no failure if absent).
 Environment=CODE_TELEMETRY_CONFIG=%h/.config/code-telemetry/config.json
 EnvironmentFile=-%h/.config/code-telemetry/env
+
+# Sandboxing. ProtectSystem=strict makes the entire filesystem read-only except
+# for the directories listed in ReadWritePaths. We need write access only to
+# the state dir and the user cache dir; ~/.claude and ~/.codex are read-only
+# sources and remain readable by default.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry %t
+
+# Logging: route everything to the journal with a stable identifier so
+# `journalctl --user -u code-telemetry -f` is the single source of truth.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=code-telemetry
 
 [Install]
 WantedBy=default.target
