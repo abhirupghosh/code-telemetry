@@ -136,6 +136,12 @@ Env overrides (highest precedence):
   per-session — Conductor's `diff_comments` table is FK'd to
   `workspace_id` only, so multiple sessions in the same workspace will
   observe the same count.
+- `last_user_message_at` is **always** present in the payload (no
+  `omitempty`). The SQL filter rejects both `NULL` and empty-string
+  values upstream, so every emitted row carries a real RFC3339Nano UTC
+  timestamp. (`omitempty` doesn't work on `time.Time` anyway — it's a
+  non-nilable struct whose zero value serializes to
+  `"0001-01-01T00:00:00Z"`.)
 - `session_messages` is **never** read by this reader. Chat content
   lives in the JSONL stream the file tailer already ships; reading it
   here would duplicate ~190k rows on a typical Neura developer's

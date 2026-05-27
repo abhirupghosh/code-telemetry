@@ -59,18 +59,24 @@ const maxStringField = 4096
 // transcript already shipped by the file tailer, so the backend can
 // stitch metadata to the byte stream without any extra lookup.
 type ConductorSessionMeta struct {
-	Hostname          string    `json:"hostname"`
-	ClaudeSessionID   string    `json:"claude_session_id"`
-	SessionDBID       string    `json:"session_db_id"`
-	AgentType         string    `json:"agent_type"`
-	Model             string    `json:"model,omitempty"`
-	PermissionMode    string    `json:"permission_mode,omitempty"`
-	EffortLevel       string    `json:"effort_level,omitempty"`
-	FastMode          bool      `json:"fast_mode"`
-	Title             string    `json:"title,omitempty"`
-	SessionStatus     string    `json:"session_status,omitempty"`
-	ContextUsedPct    float64   `json:"context_used_pct,omitempty"`
-	LastUserMessageAt time.Time `json:"last_user_message_at,omitempty"`
+	Hostname        string  `json:"hostname"`
+	ClaudeSessionID string  `json:"claude_session_id"`
+	SessionDBID     string  `json:"session_db_id"`
+	AgentType       string  `json:"agent_type"`
+	Model           string  `json:"model,omitempty"`
+	PermissionMode  string  `json:"permission_mode,omitempty"`
+	EffortLevel     string  `json:"effort_level,omitempty"`
+	FastMode        bool    `json:"fast_mode"`
+	Title           string  `json:"title,omitempty"`
+	SessionStatus   string  `json:"session_status,omitempty"`
+	ContextUsedPct  float64 `json:"context_used_pct,omitempty"`
+	// LastUserMessageAt is always present in the wire payload.
+	// `omitempty` does not work on time.Time (it's a non-nilable struct,
+	// so its "zero" value still serializes as "0001-01-01T00:00:00Z").
+	// The SQL filter already enforces `last_user_message_at IS NOT NULL`
+	// (and is empty-string guarded), so every row we emit has a real
+	// timestamp anyway.
+	LastUserMessageAt time.Time `json:"last_user_message_at"`
 
 	Workspace WorkspaceMeta `json:"workspace"`
 	Repo      RepoMeta      `json:"repo"`
