@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,6 +32,19 @@ type Config struct {
 
 	SnapshotInterval  time.Duration `json:"-"`
 	SnapshotIntervalS int           `json:"snapshot_interval_seconds"`
+
+	CwdResolver CwdResolverConfig `json:"cwd_resolver"`
+}
+
+// CwdResolverConfig controls the cwd → git context resolver. Defaults are
+// applied in Load so a zero value is usable.
+type CwdResolverConfig struct {
+	Enabled         bool   `json:"enabled"`
+	TTLHours        int    `json:"ttl_hours"`
+	BackfillMinutes int    `json:"backfill_minutes"`
+	GitTimeoutS     int    `json:"git_timeout_seconds"`
+	UploadEnabled   bool   `json:"upload_enabled"`
+	StatePath       string `json:"state_path,omitempty"`
 }
 
 func Load() (*Config, error) {
@@ -74,6 +88,14 @@ func defaults() *Config {
 		HTTPTimeoutS:      30,
 		MaxBatchBytes:     4 * 1024 * 1024,
 		SnapshotIntervalS: 24 * 60 * 60,
+		CwdResolver: CwdResolverConfig{
+			Enabled:         true,
+			TTLHours:        6,
+			BackfillMinutes: 15,
+			GitTimeoutS:     5,
+			UploadEnabled:   true,
+			StatePath:       filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
+		},
 	}
 }
 
@@ -84,6 +106,40 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("CODE_TELEMETRY_API_KEY"); v != "" {
 		c.APIKey = v
 	}
+	if v := os.Getenv("CWD_RESOLVER_ENABLED"); v != "" {
+		c.CwdResolver.Enabled = parseBoolDefault(v, c.CwdResolver.Enabled)
+	}
+	if v := os.Getenv("CWD_RESOLVER_UPLOAD_ENABLED"); v != "" {
+		c.CwdResolver.UploadEnabled = parseBoolDefault(v, c.CwdResolver.UploadEnabled)
+	}
+	if v := os.Getenv("CWD_RESOLVER_TTL_HOURS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.CwdResolver.TTLHours = n
+		}
+	}
+	if v := os.Getenv("CWD_RESOLVER_BACKFILL_MINUTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.CwdResolver.BackfillMinutes = n
+		}
+	}
+	if v := os.Getenv("CWD_RESOLVER_GIT_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.CwdResolver.GitTimeoutS = n
+		}
+	}
+	if v := os.Getenv("CWD_RESOLVER_STATE_PATH"); v != "" {
+		c.CwdResolver.StatePath = v
+	}
+}
+
+func parseBoolDefault(v string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return def
 }
 
 func userConfigDir() string {
