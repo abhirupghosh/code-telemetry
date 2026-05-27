@@ -35,6 +35,12 @@ type Daemon struct {
 	flushOnce sync.Once
 }
 
+// inodeOfFn is a thin test seam over inodeOf so tests can simulate
+// platforms where Sys() doesn't return *syscall.Stat_t (overlayfs,
+// some NFS configs, future non-Linux backends). Production callers
+// must not reassign it outside tests.
+var inodeOfFn = inodeOf
+
 func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	store, err := state.Open(cfg.StatePath)
 	if err != nil {
@@ -288,11 +294,25 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 	if err != nil {
 		return
 	}
-	inode := inodeOf(info)
+	inode := inodeOfFn(info)
 	size := info.Size()
 
 	prev, _ := d.store.Get(src.Name, path)
-	if prev.Inode != 0 && prev.Inode != inode {
+	// Non-POSIX filesystems (overlayfs in some container setups, certain
+	// NFSv3 configurations) leave inode == 0 because Sys() isn't a
+	// *syscall.Stat_t we can read. Without an inode we cannot tell a
+	// rotated/replaced file apart from the original, so the safest
+	// behaviour is to discard any prior offset and re-ship from byte 0.
+	// We'd rather pay duplicate-shipment cost than silently skip bytes
+	// after a rotation we couldn't detect. Logged once-per-call so this
+	// shows up in support tickets but doesn't flood production logs.
+	if inode == 0 {
+		if prev.SyncedOffset != 0 || prev.Inode != 0 {
+			d.log.Warn("inode unavailable, resetting resume state",
+				"path", path, "prev_offset", prev.SyncedOffset)
+		}
+		prev = state.FileState{}
+	} else if prev.Inode != 0 && prev.Inode != inode {
 		prev = state.FileState{}
 	}
 	// Tail truncation: the file shrank below our last synced offset

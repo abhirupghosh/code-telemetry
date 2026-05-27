@@ -447,3 +447,50 @@ func TestHandlePath_DetectsTruncation(t *testing.T) {
 		t.Fatalf("SyncedOffset after truncation: got %d, want %d", got.SyncedOffset, len(body))
 	}
 }
+
+// TestHandlePath_ResumesFromZero_WhenInodeUnavailable verifies the
+// non-POSIX FS fallback: if inodeOfFn returns 0 (overlayfs, some NFS
+// configs), the daemon discards any saved offset and re-ships from
+// byte 0 rather than trusting a resume that can't be inode-validated.
+func TestHandlePath_ResumesFromZero_WhenInodeUnavailable(t *testing.T) {
+	claudeRoot := t.TempDir()
+	projDir := filepath.Join(claudeRoot, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(projDir, "session.jsonl")
+	// File is large enough that if we incorrectly trusted the saved
+	// offset of 30, we'd only ship the trailing bytes.
+	body := []byte(`{"line":1}` + "\n" + `{"line":2}` + "\n" + `{"line":3}` + "\n")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	d, sink, teardown := newSinkDaemon(t, claudeRoot)
+	defer teardown()
+
+	// Pre-populate state with a non-zero offset and a real inode value
+	// — the bug would have honoured the saved offset and only shipped
+	// the tail.
+	d.store.Put(state.FileState{
+		Source:       "claude",
+		Path:         path,
+		Inode:        99999,
+		SyncedOffset: 20,
+		Size:         int64(len(body)),
+		LastSyncedAt: time.Now().UTC(),
+	})
+
+	// Override the inode test seam to simulate a non-POSIX FS.
+	orig := inodeOfFn
+	inodeOfFn = func(os.FileInfo) uint64 { return 0 }
+	defer func() { inodeOfFn = orig }()
+
+	d.handlePath(context.Background(), path)
+
+	total, _ := sink.snapshot()
+	if total != int64(len(body)) {
+		t.Fatalf("expected full file (%d bytes) re-shipped when inode unavailable, got %d",
+			len(body), total)
+	}
+}
