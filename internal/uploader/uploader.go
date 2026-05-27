@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
@@ -121,6 +122,57 @@ func (c *Client) UploadCwdContext(ctx context.Context, entry cwdresolver.CwdCont
 	if resp.StatusCode >= 300 {
 		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("upload cwd-context: %s: %s", resp.Status, buf)
+	}
+	io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// UploadConductorSessionMeta ships one Conductor session-metadata
+// document to Neura. Mirrors UploadCwdContext's error policy so the
+// conductor reader can apply identical graceful-degrade rules:
+//
+//	404            → conductor.EndpointNotFoundError (degrade to local-only)
+//	other 4xx      → conductor.PermanentUploadError  (log, don't retry)
+//	5xx / network  → plain error                     (retry on next poll)
+//
+// The idempotency key passed in is sha256(claude_session_id + ':' +
+// RFC3339Nano) — see conductor.idempotencyKey. The backend should
+// upsert keyed on this header so a daemon restart that replays
+// already-emitted rows is a no-op.
+func (c *Client) UploadConductorSessionMeta(ctx context.Context, entry conductor.ConductorSessionMeta, idempotencyKey string) error {
+	url := c.baseURL + "/api/telemetry/conductor-session-meta"
+	body, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("User-Agent", userAgent())
+	req.Header.Set("X-Telemetry-Client-Version", version.Version)
+	req.Header.Set("X-Telemetry-Idempotency-Key", idempotencyKey)
+	req.Header.Set("X-Telemetry-Reader-Version", strconv.Itoa(entry.ReaderVersion))
+	req.Header.Set("X-Telemetry-Captured-At", entry.CapturedAt.UTC().Format(time.RFC3339))
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		io.Copy(io.Discard, resp.Body)
+		return conductor.EndpointNotFoundError{URL: url}
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return conductor.PermanentUploadError{Status: resp.StatusCode, Body: string(buf)}
+	}
+	if resp.StatusCode >= 300 {
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("upload conductor-session-meta: %s: %s", resp.Status, buf)
 	}
 	io.Copy(io.Discard, resp.Body)
 	return nil

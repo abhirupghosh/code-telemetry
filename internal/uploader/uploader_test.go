@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
@@ -312,6 +313,101 @@ func TestUploadCwdContext_NetworkError(t *testing.T) {
 	var enf cwdresolver.EndpointNotFoundError
 	if errors.As(err, &enf) {
 		t.Errorf("network error should not be EndpointNotFoundError, got %v", err)
+	}
+}
+
+func TestUploadConductorSessionMeta_Success(t *testing.T) {
+	t.Parallel()
+	srv, recorded := newRecordingServer(t, http.StatusOK, "")
+	c := New(srv.URL, "tok", 5*time.Second)
+
+	captured := time.Date(2026, 5, 27, 12, 0, 0, 0, time.UTC)
+	entry := conductor.ConductorSessionMeta{
+		Hostname:        "laptop",
+		ClaudeSessionID: "uuid-abc",
+		SessionDBID:     "sess-1",
+		AgentType:       "claude",
+		Model:           "claude-opus-4.7",
+		CapturedAt:      captured,
+		ReaderVersion:   1,
+	}
+	if err := c.UploadConductorSessionMeta(context.Background(), entry, "key-xyz"); err != nil {
+		t.Fatalf("UploadConductorSessionMeta: %v", err)
+	}
+	if got := len(*recorded); got != 1 {
+		t.Fatalf("expected 1 request, got %d", got)
+	}
+	r := (*recorded)[0]
+	if r.path != "/api/telemetry/conductor-session-meta" {
+		t.Errorf("path = %s", r.path)
+	}
+	if got := r.headers.Get("X-Telemetry-Idempotency-Key"); got != "key-xyz" {
+		t.Errorf("X-Telemetry-Idempotency-Key = %q", got)
+	}
+	if got := r.headers.Get("X-Telemetry-Reader-Version"); got != "1" {
+		t.Errorf("X-Telemetry-Reader-Version = %q", got)
+	}
+	if got := r.headers.Get("X-Telemetry-Captured-At"); got != captured.Format(time.RFC3339) {
+		t.Errorf("X-Telemetry-Captured-At = %q", got)
+	}
+	var decoded conductor.ConductorSessionMeta
+	if err := json.Unmarshal(r.body, &decoded); err != nil {
+		t.Fatalf("body not valid JSON: %v\n%s", err, r.body)
+	}
+	if decoded.ClaudeSessionID != entry.ClaudeSessionID {
+		t.Errorf("round-trip mismatch: %+v", decoded)
+	}
+}
+
+func TestUploadConductorSessionMeta_404_TypedEndpointNotFoundError(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRecordingServer(t, http.StatusNotFound, "")
+	c := New(srv.URL, "k", time.Second)
+	err := c.UploadConductorSessionMeta(context.Background(), conductor.ConductorSessionMeta{}, "k")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var enf conductor.EndpointNotFoundError
+	if !errors.As(err, &enf) {
+		t.Fatalf("expected conductor.EndpointNotFoundError, got %T: %v", err, err)
+	}
+	if !strings.Contains(enf.URL, "/api/telemetry/conductor-session-meta") {
+		t.Errorf("EndpointNotFoundError.URL = %q", enf.URL)
+	}
+}
+
+func TestUploadConductorSessionMeta_4xx_TypedPermanent(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRecordingServer(t, http.StatusBadRequest, "bad")
+	c := New(srv.URL, "k", time.Second)
+	err := c.UploadConductorSessionMeta(context.Background(), conductor.ConductorSessionMeta{}, "k")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var pe conductor.PermanentUploadError
+	if !errors.As(err, &pe) {
+		t.Fatalf("expected conductor.PermanentUploadError, got %T: %v", err, err)
+	}
+	if pe.Status != http.StatusBadRequest {
+		t.Errorf("Status = %d", pe.Status)
+	}
+}
+
+func TestUploadConductorSessionMeta_5xx_PlainErrorRetryable(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRecordingServer(t, http.StatusBadGateway, "boom")
+	c := New(srv.URL, "k", time.Second)
+	err := c.UploadConductorSessionMeta(context.Background(), conductor.ConductorSessionMeta{}, "k")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var pe conductor.PermanentUploadError
+	if errors.As(err, &pe) {
+		t.Error("5xx must not be PermanentUploadError")
+	}
+	var enf conductor.EndpointNotFoundError
+	if errors.As(err, &enf) {
+		t.Error("5xx must not be EndpointNotFoundError")
 	}
 }
 
