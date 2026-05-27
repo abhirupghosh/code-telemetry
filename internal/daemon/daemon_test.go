@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/config"
+	"github.com/abhirupghosh/code-telemetry/internal/state"
 )
 
 // fileList flattens the Files slice across both sources so tests can
@@ -357,5 +358,92 @@ func TestCatchup_ShipsPrePopulatedFiles(t *testing.T) {
 
 	if got := totalBytes.Load(); got != int64(len(body)) {
 		t.Fatalf("catchup shipped %d bytes, want %d (reqs=%d)", got, len(body), reqCount.Load())
+	}
+}
+
+// newSinkDaemon spins up a daemon wired to an in-memory sink HTTP
+// server, returning the daemon, the sink, and a teardown. Pulls all
+// the boilerplate out of the small per-test setup blocks below.
+func newSinkDaemon(t *testing.T, claudeRoot string) (*Daemon, *receivedBytes, func()) {
+	t.Helper()
+	sink := newReceivedBytes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sink.add(r.Header.Get("X-Telemetry-Path-Hash"), int64(len(body)))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	root := t.TempDir()
+	cfg := &config.Config{
+		NeuraBaseURL:  srv.URL,
+		APIKey:        "test",
+		ClaudeRoot:    claudeRoot,
+		StatePath:     filepath.Join(root, "state.json"),
+		HTTPTimeout:   5 * time.Second,
+		MaxBatchBytes: 4 * 1024 * 1024,
+		ExtraSources:  config.ExtraSourcesConfig{Disabled: true},
+		CwdResolver:   config.CwdResolverConfig{Enabled: false},
+	}
+	d, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		srv.Close()
+		t.Fatalf("New: %v", err)
+	}
+	return d, sink, srv.Close
+}
+
+// TestHandlePath_DetectsTruncation verifies that when a file shrinks
+// below the previously synced offset (in-place truncation, e.g. the
+// app rewrote the transcript from byte 0), the daemon resets its
+// resume state and re-ships the new contents from offset 0 instead of
+// silently skipping the file forever.
+func TestHandlePath_DetectsTruncation(t *testing.T) {
+	claudeRoot := t.TempDir()
+	projDir := filepath.Join(claudeRoot, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(projDir, "session.jsonl")
+	body := []byte(`{"after":"truncation"}` + "\n")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	d, sink, teardown := newSinkDaemon(t, claudeRoot)
+	defer teardown()
+
+	// Pre-populate state with a much larger SyncedOffset than the
+	// current file size — simulating the "we shipped 1000 bytes, then
+	// the file got truncated to a few dozen" case.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	d.store.Put(state.FileState{
+		Source:       "claude",
+		Path:         path,
+		Inode:        inodeOf(info),
+		SyncedOffset: 1000,
+		Size:         1000,
+		LastSyncedAt: time.Now().UTC(),
+	})
+
+	d.handlePath(context.Background(), path)
+
+	// Bytes shipped should equal the full new body — proving the daemon
+	// re-shipped from offset 0 after detecting truncation.
+	total, _ := sink.snapshot()
+	if total != int64(len(body)) {
+		t.Fatalf("expected %d bytes re-shipped after truncation, got %d", len(body), total)
+	}
+	got, ok := d.store.Get("claude", path)
+	if !ok {
+		t.Fatal("state missing after handlePath")
+	}
+	if got.SyncedOffset != int64(len(body)) {
+		t.Fatalf("SyncedOffset after truncation: got %d, want %d", got.SyncedOffset, len(body))
 	}
 }

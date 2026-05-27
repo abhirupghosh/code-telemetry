@@ -295,6 +295,18 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 	if prev.Inode != 0 && prev.Inode != inode {
 		prev = state.FileState{}
 	}
+	// Tail truncation: the file shrank below our last synced offset
+	// (in-place truncation, e.g. `: > file` or app-side log rotation
+	// that reuses the same inode). The pre-fix code returned early here
+	// because the `prev.SyncedOffset >= size` guard caught both "no new
+	// bytes" and "file shrank" cases, missing the latter entirely. Reset
+	// the offset and continue with normal handling so the new contents
+	// are re-shipped from byte 0.
+	if size < prev.SyncedOffset {
+		d.log.Warn("file truncated, resetting offset",
+			"path", path, "prev_offset", prev.SyncedOffset, "new_size", size)
+		prev.SyncedOffset = 0
+	}
 	if prev.SyncedOffset >= size {
 		return
 	}
