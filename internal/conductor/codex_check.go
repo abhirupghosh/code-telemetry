@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+// Thresholds for the codex-coverage diagnostic. Exposed as package-level
+// constants so they're discoverable and tunable in one place.
+const (
+	// codexCoverageMinDiff is the minimum absolute gap (DB - disk)
+	// before we warn. A 1-2 session gap is almost always noise:
+	// in-flight clock skew between Conductor and the file system, or a
+	// session that just landed and hasn't been fsync'd to the JSONL
+	// path yet. Requiring at least 3 missing sessions filters that
+	// out without hiding real coverage drops.
+	codexCoverageMinDiff = 3
+
+	// codexCoverageRatioThreshold is the minimum DB/disk ratio before
+	// we warn. The absolute-diff check alone would false-positive at
+	// small sample sizes (4 DB vs 3 disk = 1 missing session but a
+	// 33% gap), so we also require the ratio to be at least 1.25 —
+	// i.e. Conductor sees noticeably more than the tailer can ship.
+	codexCoverageRatioThreshold = 1.25
+)
+
 // runCodexCoverageDiagnostic is invoked once on startup (after the first
 // poll) when Conductor is present. It compares the number of recent
 // codex sessions Conductor has in its DB against the number of recent
@@ -82,15 +101,12 @@ func (r *Reader) checkCodexCoverage(ctx context.Context) (*coverageGap, bool) {
 	jsonlCount := countRecentJSONL(filepath.Join(home, ".codex", "sessions"), since)
 
 	// Tolerance: small differences are noise (file rotation, in-flight
-	// writes, sessions started just before the cutoff). Flag only when
-	// the DB has at least minDiff more than disk AND the ratio is >
-	// 1.25 — roughly "Conductor sees significantly more codex than the
-	// file tailer can ship".
-	const minDiff = 3
-	if dbCount-jsonlCount < minDiff {
+	// writes, sessions started just before the cutoff). Both thresholds
+	// must trip to warn. See the package-level const block for rationale.
+	if dbCount-jsonlCount < codexCoverageMinDiff {
 		return nil, true
 	}
-	if float64(dbCount) < 1.25*float64(jsonlCount) {
+	if float64(dbCount) < codexCoverageRatioThreshold*float64(jsonlCount) {
 		return nil, true
 	}
 	return &coverageGap{DBCount: dbCount, JSONLCount: jsonlCount}, true
