@@ -50,7 +50,21 @@ func (w *Watcher) Close() error { return w.fsw.Close() }
 
 // Start performs the initial recursive watch registration and begins
 // dispatching debounced events. It is non-blocking.
+//
+// The event loop is spawned BEFORE the recursive walk to close a race
+// window: if a new directory is created between the walk visiting its
+// parent and Start() returning, fsnotify would emit a Create on the
+// parent (already watched) and handle() can pick it up and Add() it.
+// If the loop started after the walk, those Create events would fire
+// into a closed/unread channel and be lost forever — and since catchup
+// only re-walks on daemon startup, lost watches mean lost transcripts.
+//
+// The flipped race window — events firing for paths the walk hasn't
+// registered yet — is benign: the walk itself will register the dirs,
+// and catchup re-stats all existing files at startup, so nothing is
+// dropped permanently.
 func (w *Watcher) Start() error {
+	go w.loop()
 	for _, root := range w.roots {
 		if err := w.addRecursive(root); err != nil {
 			w.log.Warn("watch root failed", "root", root, "err", err)
@@ -61,7 +75,6 @@ func (w *Watcher) Start() error {
 			w.log.Warn("watch file parent failed", "file", f, "err", err)
 		}
 	}
-	go w.loop()
 	return nil
 }
 
