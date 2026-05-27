@@ -1,0 +1,7 @@
+/code-telemetry
+/bin/
+/dist/
+*.test
+*.out
+.idea/
+.vscode/
