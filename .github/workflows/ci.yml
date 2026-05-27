@@ -9,11 +9,15 @@ on:
 jobs:
   test:
     name: test ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: linux
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - os: macos
+            runner: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
