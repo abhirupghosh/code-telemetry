@@ -164,8 +164,14 @@ func querySessions(ctx context.Context, db *sql.DB, after time.Time, opts QueryO
 	// Build column list. Some fields are optional joins; when off, we
 	// scan into a constant zero so the row-decode stays uniform.
 	cols := []string{
-		"s.id",                  // 0
-		"s.claude_session_id",   // 1
+		"s.id",                // 0
+		"s.claude_session_id", // 1
+		// Note: in the live Conductor DB, sessions.agent_type is declared
+		// without an explicit SQLite type (just `agent_type,` in the DDL).
+		// The driver still scans it into sql.NullString correctly because
+		// SQLite uses dynamic typing — the column ends up with BLOB
+		// affinity but stores TEXT values, and modernc.org/sqlite handles
+		// the conversion transparently.
 		"s.agent_type",          // 2
 		"s.model",               // 3
 		"s.permission_mode",     // 4
