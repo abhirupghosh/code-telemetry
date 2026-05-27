@@ -116,23 +116,38 @@ func isUnsafePathPrefix(dir string) bool {
 // On Windows the uid/world-writable checks are skipped (Go's syscall.Stat_t
 // shape is not portable). The prefix check still runs.
 func safeToProbe(dir string) error {
-	if isUnsafePathPrefix(dir) {
+	// TOCTOU mitigation: resolve symlinks ONCE and use the same path for
+	// every subsequent check. Previously the prefix check ran against the
+	// raw input while os.Stat (in checkWorldWritable + checkGitOwnership)
+	// followed symlinks — if a symlink were swapped between the two stats
+	// an attacker could pass the prefix gate with one target and the
+	// ownership gate with another. EvalSymlinks here, single resolved path
+	// downstream, no inconsistency window.
+	//
+	// If EvalSymlinks fails (broken symlink, missing dir, permission
+	// denied on a parent component) we fail closed: an unresolvable path
+	// is not one we want to exec git against.
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ErrUnsafePath
+	}
+	if isUnsafePathPrefix(resolved) {
 		return ErrUnsafePath
 	}
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	info, err := os.Stat(dir)
+	info, err := os.Stat(resolved)
 	if err != nil {
-		// Caller already stat'd; if it disappeared between then and now,
-		// let probeGit handle the not-a-repo case normally.
+		// Disappeared between EvalSymlinks and Stat — treat as
+		// not-a-repo, same as the pre-fix behaviour.
 		return nil
 	}
 	myUID := uint32(os.Getuid())
 	if err := checkWorldWritable(info, myUID); err != nil {
 		return err
 	}
-	gitPath := filepath.Join(dir, ".git")
+	gitPath := filepath.Join(resolved, ".git")
 	if err := checkGitOwnership(gitPath, myUID); err != nil {
 		return err
 	}

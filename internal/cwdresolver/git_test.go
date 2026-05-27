@@ -388,6 +388,66 @@ func TestCheckGitOwnership_ForeignUidRejected(t *testing.T) {
 	}
 }
 
+// TestSafeToProbe_SymlinkResolution verifies the TOCTOU mitigation:
+// safeToProbe resolves symlinks once at the top and uses the resolved
+// path for every check. A symlink and its target should produce the
+// same outcome (both pass), and a symlink whose target is on the
+// deny-list must be rejected even though the symlink itself lives in
+// an allowed dir.
+func TestSafeToProbe_SymlinkResolution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink semantics differ on windows")
+	}
+	allowTempDirs(t)
+	// 1. Symlink to a real allowed dir: both paths should succeed.
+	real := filepath.Join(t.TempDir(), "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	errReal := safeToProbe(real)
+	errLink := safeToProbe(link)
+	if errReal != errLink {
+		t.Fatalf("symlink vs real outcome diverged: real=%v link=%v", errReal, errLink)
+	}
+	if errReal != nil {
+		t.Fatalf("expected both to succeed, got %v", errReal)
+	}
+
+	// 2. Symlink with target on the deny-list must be rejected. Re-enable
+	// /tmp on the deny-list locally so the test asserts the rejection
+	// path; the containing dir for the symlink itself is also under
+	// t.TempDir() so we need a narrow prefix that only covers the
+	// target path.
+	denyTarget := filepath.Join(t.TempDir(), "deny-target")
+	if err := os.MkdirAll(denyTarget, 0o755); err != nil {
+		t.Fatalf("mkdir deny: %v", err)
+	}
+	orig := unsafePathPrefixes
+	unsafePathPrefixes = []string{denyTarget}
+	t.Cleanup(func() { unsafePathPrefixes = orig })
+
+	denyLink := filepath.Join(t.TempDir(), "deny-link")
+	if err := os.Symlink(denyTarget, denyLink); err != nil {
+		t.Fatalf("symlink deny: %v", err)
+	}
+	if err := safeToProbe(denyLink); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("safeToProbe(symlink-to-deny-listed) = %v, want ErrUnsafePath", err)
+	}
+
+	// 3. Broken symlink (target doesn't exist) must fail closed.
+	broken := filepath.Join(t.TempDir(), "broken-link")
+	if err := os.Symlink("/nonexistent/path/for/test", broken); err != nil {
+		t.Fatalf("symlink broken: %v", err)
+	}
+	if err := safeToProbe(broken); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("safeToProbe(broken-symlink) = %v, want ErrUnsafePath (fail closed)", err)
+	}
+}
+
 // TestCheckGitOwnership_WorktreePointerToUnsafePath pins the prefix check
 // on the gitdir pointer target. We craft a .git file that says
 // `gitdir: /tmp/somewhere-evil`. The target is (by construction of the
