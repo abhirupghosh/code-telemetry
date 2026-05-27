@@ -190,6 +190,14 @@ func checkGitOwnership(gitPath string, myUID uint32) error {
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(filepath.Dir(gitPath), target)
 		}
+		// Run the resolved pointer target through the deny-list BEFORE the
+		// uid check. An attacker with shell on the box can drop a .git file
+		// in any dir we own that says `gitdir: /tmp/evil-but-owned-by-me` —
+		// without this prefix gate, the uid check would pass (it IS owned
+		// by us) and git would happily read config from the planted gitdir.
+		if isUnsafePathPrefix(target) {
+			return ErrUnsafePath
+		}
 		tInfo, err := os.Stat(target)
 		if err != nil {
 			return nil

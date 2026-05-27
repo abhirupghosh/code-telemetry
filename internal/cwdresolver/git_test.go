@@ -388,6 +388,40 @@ func TestCheckGitOwnership_ForeignUidRejected(t *testing.T) {
 	}
 }
 
+// TestCheckGitOwnership_WorktreePointerToUnsafePath pins the prefix check
+// on the gitdir pointer target. We craft a .git file that says
+// `gitdir: /tmp/somewhere-evil`. The target is (by construction of the
+// test process's own uid) ownership-clean, but the path is on the
+// deny-list — so the helper must reject BEFORE the uid check fires. If
+// the prefix gate is ever removed, the worktree pointer becomes a
+// trivial bypass: drop a .git file in a dir you own, point it at any
+// /tmp path, and the planted gitdir's config gets loaded.
+func TestCheckGitOwnership_WorktreePointerToUnsafePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("deny-list targets unix tmpfs paths")
+	}
+	// We need the dir holding the .git file to be allowed (so t.TempDir's
+	// /tmp/... root doesn't trip the guard), but we ALSO need the deny-list
+	// to be active so the gitdir pointer target gets rejected. Swap to a
+	// deny-list that only covers the pointer target's prefix, not the
+	// containing dir.
+	orig := unsafePathPrefixes
+	unsafePathPrefixes = []string{"/tmp/somewhere-evil"}
+	t.Cleanup(func() { unsafePathPrefixes = orig })
+	dir := t.TempDir()
+	gitPath := filepath.Join(dir, ".git")
+	// Plain text gitdir pointer file. Doesn't need to be a real gitdir —
+	// the prefix check fires before os.Stat(target) is even called.
+	contents := "gitdir: /tmp/somewhere-evil\n"
+	if err := os.WriteFile(gitPath, []byte(contents), 0o644); err != nil {
+		t.Fatalf("write .git pointer: %v", err)
+	}
+	err := checkGitOwnership(gitPath, uint32(os.Getuid()))
+	if !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("checkGitOwnership(.git -> /tmp/...) = %v, want ErrUnsafePath", err)
+	}
+}
+
 // TestProbeGit_NormalRepoStillResolves is the regression test: with the
 // guard in place, an ordinary repo we own outside the deny-list still
 // resolves cleanly. We piggy-back on TestProbeGit_RegularRepo's structure
