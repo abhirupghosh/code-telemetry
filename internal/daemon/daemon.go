@@ -38,16 +38,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	home, _ := os.UserHomeDir()
-	srcs := []sources.Source{
-		{Name: "claude", Root: cfg.ClaudeRoot, Files: []string{
-			filepath.Join(home, ".claude", "history.jsonl"),
-		}},
-		{Name: "codex", Root: cfg.CodexRoot, Files: []string{
-			filepath.Join(home, ".codex", "history.jsonl"),
-			filepath.Join(home, ".codex", "session_index.jsonl"),
-		}},
-	}
+	srcs := buildSources(cfg)
 	byDir := map[string]sources.Source{}
 	for _, s := range srcs {
 		byDir[s.Root] = s
@@ -70,6 +61,22 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		d.resolver = resolver
 	}
 	return d, nil
+}
+
+// buildSources assembles the source list from config. Extra (top-level)
+// history files come from the user's home dir; tests can override the
+// roots via cfg.ClaudeRoot / cfg.CodexRoot.
+func buildSources(cfg *config.Config) []sources.Source {
+	home, _ := os.UserHomeDir()
+	return []sources.Source{
+		{Name: "claude", Root: cfg.ClaudeRoot, Files: []string{
+			filepath.Join(home, ".claude", "history.jsonl"),
+		}},
+		{Name: "codex", Root: cfg.CodexRoot, Files: []string{
+			filepath.Join(home, ".codex", "history.jsonl"),
+			filepath.Join(home, ".codex", "session_index.jsonl"),
+		}},
+	}
 }
 
 func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source) (*cwdresolver.Resolver, error) {
