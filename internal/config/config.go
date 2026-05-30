@@ -23,6 +23,16 @@ type Config struct {
 	HTTPTimeout     time.Duration `json:"-"`
 	HTTPTimeoutS    int           `json:"http_timeout_seconds"`
 
+	// FlushInterval is the cadence at which the global flush queue
+	// drains buffered events to Neura. Smaller values reduce in-memory
+	// residency (and shutdown drain time) at the cost of more outbound
+	// requests; larger values pack more events per request and tame the
+	// rate limiter during catchup / subagent storms. 2s is the
+	// NEURA-652 default — empirically the sweet spot for a single laptop's
+	// catchup against Neura's ~10 req/s/user limit.
+	FlushInterval  time.Duration `json:"-"`
+	FlushIntervalS int           `json:"flush_interval_seconds"`
+
 	// Codex stores event-level telemetry in ~/.codex/logs_2.sqlite. We tail
 	// the `logs` table by autoincrement id and ship new rows as JSONL chunks
 	// through the same endpoint as transcripts.
@@ -103,6 +113,7 @@ func Load() (*Config, error) {
 	c.UploadInterval = time.Duration(c.UploadIntervalS) * time.Second
 	c.HTTPTimeout = time.Duration(c.HTTPTimeoutS) * time.Second
 	c.SnapshotInterval = time.Duration(c.SnapshotIntervalS) * time.Second
+	c.FlushInterval = time.Duration(c.FlushIntervalS) * time.Second
 
 	if c.NeuraBaseURL == "" {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
@@ -128,6 +139,7 @@ func defaults() *Config {
 		HTTPTimeoutS:      30,
 		MaxBatchBytes:     4 * 1024 * 1024,
 		SnapshotIntervalS: 24 * 60 * 60,
+		FlushIntervalS:    2,
 		CwdResolver: CwdResolverConfig{
 			Enabled:         true,
 			TTLHours:        6,
@@ -166,6 +178,11 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("CODE_TELEMETRY_API_KEY"); v != "" {
 		c.APIKey = v
+	}
+	if v := os.Getenv("CODE_TELEMETRY_FLUSH_INTERVAL"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.FlushIntervalS = n
+		}
 	}
 	if v := os.Getenv("CWD_RESOLVER_ENABLED"); v != "" {
 		c.CwdResolver.Enabled = parseBoolDefault(v, c.CwdResolver.Enabled)

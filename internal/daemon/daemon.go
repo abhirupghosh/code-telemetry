@@ -31,6 +31,7 @@ type Daemon struct {
 	log      *slog.Logger
 	store    *state.Store
 	up       *uploader.Client
+	queue    *flushQueue
 	sources  []sources.Source
 	srcByDir map[string]sources.Source
 	resolver *cwdresolver.Resolver
@@ -69,6 +70,12 @@ var inodeOfFn = inodeOf
 // reader must not block daemon shutdown forever.
 const shutdownGoroutineDeadline = 5 * time.Second
 
+// shutdownQueueDeadline bounds the synchronous flush of the in-memory
+// event queue at shutdown. Slightly larger than the goroutine deadline
+// to give a saturated upload one last attempt with retry/backoff;
+// still small enough that systemd stop completes promptly.
+const shutdownQueueDeadline = 8 * time.Second
+
 // runExtraGoroutines is nil in production. Tests can set it to inject
 // additional goroutines into d.wg (e.g. to verify Run waits on shutdown)
 // without forcing concrete resolver/conductor types to become interfaces.
@@ -94,6 +101,21 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		sources:  srcs,
 		srcByDir: byDir,
 	}
+	d.queue = newFlushQueue(
+		flushQueueConfig{
+			FlushInterval: cfg.FlushInterval,
+			MaxBatchBytes: cfg.MaxBatchBytes,
+		},
+		up,
+		store,
+		func() string {
+			if p := d.deviceID.Load(); p != nil {
+				return *p
+			}
+			return ""
+		},
+		log,
+	)
 	if cfg.CwdResolver.Enabled {
 		resolver, err := buildResolver(cfg, log, up, srcs)
 		if err != nil {
@@ -208,6 +230,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer w.Close()
 
+	// Launch the global flush queue drain goroutine. Every shipRange
+	// call now pushes parsed events onto this queue rather than firing
+	// its own UploadEventBatch — concurrent watcher events for
+	// different files share one outbound request stream so a
+	// subagent storm (5 JSONL writers at once) can't blow through
+	// Neura's ~10 req/s/user rate limit.
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.queue.Run(ctx)
+	}()
+
 	// Register with Neura up front (best-effort), then keep heartbeating.
 	// Empty deviceID is fine on failure — UploadEventBatch sends an empty
 	// device_id which the server tolerates.
@@ -278,6 +312,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			d.flushOnce.Do(func() {
+				// Drain the in-memory event queue BEFORE flushing
+				// state to disk. The queue's drainOnce promotes
+				// SyncedOffsets via store.Put as each batch ships;
+				// flushing state first would miss those advances
+				// and force the next daemon start to re-parse the
+				// already-shipped tail (idempotent but wasteful).
+				// Bounded by a short deadline so a dead network
+				// can't hang shutdown.
+				qctx, qcancel := context.WithTimeout(context.Background(), shutdownQueueDeadline)
+				if err := d.queue.Flush(qctx); err != nil {
+					d.log.Warn("flush queue drain failed", "err", err)
+				}
+				qcancel()
 				if err := d.store.Flush(); err != nil {
 					d.log.Warn("state flush failed", "err", err)
 				}
@@ -400,51 +447,56 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 		return
 	}
 
-	shipped, err := d.shipRange(ctx, src, path, prev.SyncedOffset, size)
-	if err != nil {
+	// shipRange parses the byte range and pushes enveloped events onto
+	// the global flush queue. The queue advances the file's
+	// SyncedOffset via store.Put AFTER each batch successfully ships,
+	// so handlePath no longer touches state directly — that's the only
+	// way the high-watermark contract (offset advances only after the
+	// server has the bytes) survives the producer/consumer split.
+	if err := d.shipRange(ctx, src, path, prev.SyncedOffset, size, inode); err != nil {
 		d.log.Warn("ship failed", "path", path, "err", err)
 	}
-	if shipped <= prev.SyncedOffset {
-		return
-	}
-	d.store.Put(state.FileState{
-		Source:       src.Name,
-		Path:         path,
-		Inode:        inode,
-		SyncedOffset: shipped,
-		Size:         size,
-		LastSyncedAt: time.Now().UTC(),
-	})
 }
 
 // shipRange reads [start, end) of path, parses each JSONL line into the
-// canonical Event shape, batches up to MaxBatchBytes worth, and POSTs to
-// /api/telemetry/events. Returns the new synced offset — never past the
-// last newline in the file, so trailing partial writes are re-read next
-// time.
+// canonical Event shape, and PUSHES the resulting envelopes onto the
+// global flush queue. The queue (drained by one goroutine) is what
+// actually POSTs to /api/telemetry/events — see flush_queue.go for the
+// batching policy and the high-watermark promotion rules.
 //
-// Parse errors are logged but do not abort the batch: one bad line
+// shipRange does NOT advance the file's SyncedOffset itself. Each
+// envelope carries the byte position immediately AFTER its source
+// line; the queue picks max(EndOffset) per (source, path) after a
+// successful ship and writes one state.FileState per file. That's how
+// the "offset only advances after the server has the bytes" contract
+// survives the producer/consumer split — if the queue drops the batch
+// (network error, daemon crash) the on-disk offset stays put and the
+// next watcher tick re-parses the same range.
+//
+// Parse errors are logged but do not abort the push: one bad line
 // shouldn't black-hole the rest of a transcript.
-func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64) (int64, error) {
+func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64, inode uint64) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return start, err
+		return err
 	}
 	defer f.Close()
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return start, err
+		return err
 	}
 
 	buf := make([]byte, end-start)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return start, err
+		return err
 	}
 	buf = buf[:n]
 
 	cut := bytes.LastIndexByte(buf, '\n')
 	if cut < 0 {
-		return start, nil
+		// No complete line in the window — leave the partial tail
+		// for the next watcher tick. SyncedOffset stays at `start`.
+		return nil
 	}
 	buf = buf[:cut+1]
 
@@ -462,7 +514,7 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 		// Non-transcript source (e.g. codex-sqlite); shipRange isn't
 		// the right path. Caller shouldn't have routed here, but
 		// guard rather than fan out a bogus tool to the server.
-		return start + int64(len(buf)), nil
+		return nil
 	}
 	sessionID := src.SessionID(path)
 	events, perr := parser.Parse(tool, sessionID, buf)
@@ -475,105 +527,60 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 	}
 	if scannerFailed {
 		// A scanner error means we may have lost bytes past the failure
-		// point in this window. The file offset MUST NOT advance: the
-		// giant line plus the next-newline tail would be silently
-		// skipped on the next read otherwise. Leave any events the
-		// scanner did emit before the failure unshipped here — they'll
-		// be re-parsed when we re-read the same window next tick. The
-		// idempotency_key on the server dedups the replay.
-		d.log.Warn("scanner error in window; refusing to advance file offset",
+		// point in this window. We deliberately DO NOT write a
+		// state.Put here — leaving the on-disk SyncedOffset where it
+		// was means the next watcher tick re-reads the same window
+		// and the scanner deterministically errors at the same line.
+		// Other files keep flowing because the queue is global; only
+		// this one file is stuck until somebody bumps the scanner cap
+		// or trims the line. Drop any pre-error envelopes too: the
+		// next re-parse will re-emit them and the idempotency_key
+		// dedups the replay. Stuck is better than silent data loss.
+		d.log.Warn("scanner error in window; not pushing envelopes, file offset unchanged",
 			"path", path, "start", start, "end", end)
-		return start, nil
+		return nil
 	}
 	if len(events) == 0 {
-		return start + int64(len(buf)), nil
-	}
-
-	devicePtr := d.deviceID.Load()
-	var deviceID string
-	if devicePtr != nil {
-		deviceID = *devicePtr
-	}
-
-	// Batch events up to MaxBatchBytes-worth of payload bytes per
-	// request. Approximate sizing using payload byte length plus a
-	// small per-event envelope overhead — exactness doesn't matter,
-	// only "don't ship a 50MB body to a 4MB endpoint."
-	const envelopeOverhead = 256
-	batchLimit := d.cfg.MaxBatchBytes
-	if batchLimit <= 0 {
-		batchLimit = 4 * 1024 * 1024
-	}
-	// Hard cap on events per request — matches Neura's
-	// MAX_BATCH_SIZE = 1000 in api_telemetry.py. Hitting this returns
-	// 422 from the server, which the daemon would treat as permanent
-	// and lose the whole batch. Easier to chunk client-side.
-	const maxEventsPerBatch = 1000
-
-	// Inter-batch gap to keep a single laptop's catchup from thunder-
-	// herding Neura's rate limiter. Server allows ~10 req/s/user; we
-	// pace at slightly under that. Without this, the first run after
-	// install can blow through 200+ batches in 20s and earn a sustained
-	// 429-storm for the rest of the catchup. Steady-state traffic
-	// (5-min poll on the watcher loop) is well under the limit.
-	const interBatchDelay = 150 * time.Millisecond
-
-	var (
-		batch []uploader.EventUpload
-		size  int
-	)
-	first := true
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if !first {
-			// Pace successive batches so a single laptop's catchup
-			// doesn't lock itself out of Neura on the very first run.
-			// Respects ctx cancellation so shutdown stays prompt.
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(interBatchDelay):
-			}
-		}
-		first = false
-		resp, err := d.up.UploadEventBatch(ctx, deviceID, batch)
-		if err != nil {
-			return err
-		}
-		d.log.Info("event batch shipped",
-			"tool", tool, "session", sessionID,
-			"accepted", resp.Accepted, "deduped", resp.Deduped,
-			"batch_size", len(batch))
-		batch = batch[:0]
-		size = 0
+		// No parseable events in the window. Still advance the
+		// file's checkpoint so the watcher doesn't re-parse the
+		// same bytes on every tick — write a synthetic state.Put
+		// directly here since the queue only fires on real ship
+		// success and we'd otherwise re-read the same noise
+		// forever.
+		d.store.Put(state.FileState{
+			Source:       src.Name,
+			Path:         path,
+			Inode:        inode,
+			SyncedOffset: start + int64(len(buf)),
+			Size:         end,
+			LastSyncedAt: time.Now().UTC(),
+		})
 		return nil
 	}
 
-	for _, ev := range events {
-		up := uploader.EventUpload{
-			ExternalSessionID: ev.ExternalSessionID,
-			Tool:              string(ev.Tool),
-			Type:              string(ev.Type),
-			OccurredAt:        ev.OccurredAt,
-			IdempotencyKey:    ev.IdempotencyKey,
-			Payload:           ev.Payload,
+	// Each envelope's EndOffset is "this event's source line plus
+	// every preceding line in the parsed window." We don't know the
+	// per-line offset cheaply (parser.Parse swallows that), so all
+	// events in this Push share the same EndOffset — the end of the
+	// last newline-terminated line in the window. That's correct
+	// for the high-watermark contract: if the whole batch ships,
+	// the file's SyncedOffset jumps past every byte we just parsed.
+	// If the batch fails to ship, no offset moves and the next tick
+	// re-parses the entire window.
+	endOffset := start + int64(len(buf))
+	envs := make([]eventEnvelope, len(events))
+	for i, ev := range events {
+		envs[i] = eventEnvelope{
+			Event:     ev,
+			Source:    src.Name,
+			Path:      path,
+			Inode:     inode,
+			FileSize:  end,
+			EndOffset: endOffset,
 		}
-		evSize := len(up.Payload) + envelopeOverhead
-		if len(batch) > 0 && (size+evSize > batchLimit || len(batch) >= maxEventsPerBatch) {
-			if err := flush(); err != nil {
-				return start, err
-			}
-		}
-		batch = append(batch, up)
-		size += evSize
 	}
-	if err := flush(); err != nil {
-		return start, err
-	}
-
-	return start + int64(len(buf)), nil
+	d.queue.Push(envs)
+	return nil
 }
 
 // toolFromSourceName maps the daemon's source name to the parser's Tool
