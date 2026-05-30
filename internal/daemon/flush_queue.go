@@ -85,22 +85,26 @@ type flushQueueConfig struct {
 	// overhead). Hitting this triggers an immediate flush.
 	MaxBatchBytes int
 
-	// MaxBufferedEvents caps the in-memory backlog. When the buffer
-	// is at this size, further Push calls drop the incoming envelopes
-	// rather than appending. The on-disk SyncedOffset for those files
-	// stays where it was, so the next watcher tick re-parses the same
-	// byte range and the events get a fresh shot — no permanent loss,
-	// just delayed delivery. Defaults to 200_000 (~6 hours of catchup
-	// at the observed steady-state ingest rate, well below any laptop
-	// RAM ceiling even with multi-MiB payloads).
+	// MaxBufferedEvents caps the in-memory backlog by count. Enforced
+	// atomically per Push: if the incoming batch does not fit entirely
+	// under the cap, the ENTIRE batch is dropped (no partial appends).
+	// The on-disk SyncedOffset for those files stays where it was, so
+	// the next watcher tick re-parses the same byte range and the
+	// events get a fresh shot — no permanent loss, just delayed
+	// delivery. See Push's docstring for why per-Push atomicity is
+	// required (shipRange stamps one EndOffset across the whole batch,
+	// so dropping a subset while shipping the rest would advance state
+	// past the dropped bytes and lose them). Defaults to 200_000
+	// (~6 hours of catchup at the observed steady-state ingest rate,
+	// well below any laptop RAM ceiling even with multi-MiB payloads).
 	MaxBufferedEvents int
 
 	// MaxBufferedBytes caps the in-memory backlog in bytes (sum of
-	// payload sizes plus envelope overhead). Same shed-newest
-	// semantics as MaxBufferedEvents. Defaults to 256 MiB — chosen
-	// to survive a multi-hour Neura outage on a laptop with 8+ GiB
-	// RAM while still leaving plenty of headroom for everything else
-	// the daemon does (cwd resolver state, conductor reader, etc.).
+	// payload sizes plus envelope overhead). Same all-or-nothing
+	// per-Push semantics as MaxBufferedEvents. Defaults to 256 MiB —
+	// chosen to survive a multi-hour Neura outage on a laptop with
+	// 8+ GiB RAM while still leaving plenty of headroom for everything
+	// else the daemon does (cwd resolver state, conductor reader, etc.).
 	MaxBufferedBytes int
 }
 
@@ -208,18 +212,33 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 	}
 }
 
-// Push appends envelopes to the buffer. If the buffer is at
-// MaxBufferedEvents or MaxBufferedBytes the incoming envelopes are
-// DROPPED (shed-newest) — the on-disk SyncedOffset for those files
-// has not advanced, so the watcher will re-parse the same byte range
-// on its next tick and the events get another shot. No permanent loss,
-// just delayed delivery while the backlog drains.
+// Push appends envelopes to the buffer ATOMICALLY: either every
+// envelope in envs lands in the buffer, or none of them do. If the
+// incoming batch would push the buffer past MaxBufferedEvents or
+// MaxBufferedBytes, the ENTIRE incoming slice is dropped — no partial
+// appends. The on-disk SyncedOffset for the source file is left where
+// it was, so the watcher re-parses the same byte range on its next tick
+// and the events get another shot once the backlog drains. No permanent
+// loss, just delayed delivery.
 //
-// Without this cap a multi-hour Neura outage would grow the buffer
-// linearly with parsed events and OOM the daemon. Shed-newest (rather
-// than shed-oldest) means events already in transit toward Neura get
-// preserved — the older they are, the closer they are to the front of
-// the queue and the next successful ship.
+// Why all-or-nothing instead of dropping individual envelopes that
+// don't fit: shipRange (in daemon.go) stamps the SAME EndOffset on
+// every envelope it produces in one Push call (it doesn't track
+// per-line byte offsets cheaply). If we dropped a subset of envs while
+// keeping the rest, and the surviving envelopes shipped successfully,
+// drainOnce would advance state.SyncedOffset to that shared EndOffset —
+// which sits PAST the bytes the dropped envelopes were parsed from.
+// Those dropped events would be permanently lost on the next tick
+// because the watcher would skip past their byte range. Atomic drop
+// keeps the "offset only advances after the server has ALL the bytes
+// from that range" invariant intact.
+//
+// Without any cap a multi-hour Neura outage would grow the buffer
+// linearly with parsed events and OOM the daemon. Shed-newest (drop
+// the incoming Push rather than evicting from the front of the buffer)
+// means events already in transit toward Neura get preserved — the
+// older they are, the closer they are to the front of the queue and
+// the next successful ship.
 //
 // If the buffer reaches MaxEventsPerBatch or MaxBatchBytes the drain
 // goroutine is signalled to flush immediately; otherwise the next
@@ -229,18 +248,30 @@ func (q *flushQueue) Push(envs []eventEnvelope) {
 	if len(envs) == 0 {
 		return
 	}
+
+	// Compute the batch's bytes up-front so the cap decision is made
+	// against the whole incoming slice, not per-envelope.
+	totalBytes := 0
+	for i := range envs {
+		envs[i].payloadBytes = len(envs[i].Event.Payload) + envelopeOverhead
+		totalBytes += envs[i].payloadBytes
+	}
+
 	q.mu.Lock()
 
 	dropped := 0
-	for i := range envs {
-		envs[i].payloadBytes = len(envs[i].Event.Payload) + envelopeOverhead
-		if len(q.buf) >= q.cfg.MaxBufferedEvents ||
-			q.bytes+envs[i].payloadBytes > q.cfg.MaxBufferedBytes {
-			dropped++
-			continue
+	if len(q.buf)+len(envs) > q.cfg.MaxBufferedEvents ||
+		q.bytes+totalBytes > q.cfg.MaxBufferedBytes {
+		// Atomic drop: leave q.buf / q.bytes untouched. shipRange's
+		// caller will see no offset advance for this byte range and
+		// the watcher will re-Push the same envs on its next tick.
+		dropped = len(envs)
+	} else {
+		// Capacity available — append the whole batch.
+		for i := range envs {
+			q.buf = append(q.buf, envs[i])
+			q.bytes += envs[i].payloadBytes
 		}
-		q.buf = append(q.buf, envs[i])
-		q.bytes += envs[i].payloadBytes
 	}
 
 	shouldFlush := len(q.buf) >= q.cfg.MaxEventsPerBatch || q.bytes >= q.cfg.MaxBatchBytes

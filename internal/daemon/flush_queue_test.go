@@ -447,11 +447,16 @@ func TestFlushQueue_DoesNotRegressFileOffset(t *testing.T) {
 // -----------------------------------------------------------------------
 
 // TestFlushQueue_DropsWhenEventCountCapReached locks in the
-// MaxBufferedEvents shed-newest contract: once the buffer is at the
-// cap, further Pushes drop the incoming envelopes (rather than appending
-// and growing unbounded). The file's on-disk SyncedOffset is untouched
-// — the watcher re-parses on next tick. Pre-fix the queue had no cap
-// and a Neura outage would OOM the daemon.
+// MaxBufferedEvents all-or-nothing contract (NEURA-655): a Push that
+// would only partially fit under the cap is dropped ENTIRELY, not
+// fractionally appended. The file's on-disk SyncedOffset is untouched
+// — the watcher re-parses on next tick. A subsequent Push that fits
+// entirely under the (still-available) headroom succeeds.
+//
+// Pre-NEURA-655 the queue dropped a SUBSET of the partial Push while
+// keeping the rest. Since shipRange stamps the same EndOffset across
+// every envelope in one Push, shipping the surviving subset advanced
+// state.SyncedOffset past the dropped envelopes' bytes — losing them.
 func TestFlushQueue_DropsWhenEventCountCapReached(t *testing.T) {
 	sink := &fakeSink{}
 	sink.errEvery = errors.New("server down") // keep the buffer full
@@ -473,22 +478,35 @@ func TestFlushQueue_DropsWhenEventCountCapReached(t *testing.T) {
 		t.Fatalf("after first Push: pending=%d want 3", got)
 	}
 
-	// Push 4 more — only 2 fit under the cap; 2 must be dropped.
+	// Push 4 more — only 2 of them would fit under the cap. With the
+	// all-or-nothing semantics the entire incoming Push is dropped:
+	// pending stays at 3.
 	q.Push([]eventEnvelope{
 		makeEnvelope("claude", "/f", 1, 100, 40, "s", "k4"),
 		makeEnvelope("claude", "/f", 1, 100, 50, "s", "k5"),
 		makeEnvelope("claude", "/f", 1, 100, 60, "s", "k6"),
 		makeEnvelope("claude", "/f", 1, 100, 70, "s", "k7"),
 	})
+	if got := q.pendingCount(); got != 3 {
+		t.Fatalf("after partial-fit Push: pending=%d want 3 (whole batch dropped)", got)
+	}
+
+	// Push 2 more — these fit entirely under the remaining headroom
+	// (3 buffered + 2 incoming = 5 cap). All-or-nothing succeeds.
+	q.Push([]eventEnvelope{
+		makeEnvelope("claude", "/f", 1, 100, 80, "s", "k8"),
+		makeEnvelope("claude", "/f", 1, 100, 90, "s", "k9"),
+	})
 	if got := q.pendingCount(); got != 5 {
-		t.Fatalf("after second Push: pending=%d want 5 (cap)", got)
+		t.Fatalf("after fitting Push: pending=%d want 5", got)
 	}
 }
 
 // TestFlushQueue_DropsWhenByteCapReached locks in the
-// MaxBufferedBytes shed-newest contract. Pathological large payloads
-// (a 10 MiB tool_result) blow past a byte budget faster than the
-// event-count budget; both caps must trigger.
+// MaxBufferedBytes all-or-nothing contract (NEURA-655). Pathological
+// large payloads (a 10 MiB tool_result) blow past a byte budget faster
+// than the event-count budget; both caps must drop the whole incoming
+// Push atomically, not a subset of envelopes.
 func TestFlushQueue_DropsWhenByteCapReached(t *testing.T) {
 	sink := &fakeSink{}
 	sink.errEvery = errors.New("server down")
@@ -505,9 +523,10 @@ func TestFlushQueue_DropsWhenByteCapReached(t *testing.T) {
 		return env
 	}
 
-	// Push uses `q.bytes + payloadBytes > MaxBufferedBytes` (strict
-	// greater-than), so the cap that lets EXACTLY 3 events through is
-	// 3 × per-event-size. The 4th attempt overshoots and gets dropped.
+	// Push uses `q.bytes + totalBytes > MaxBufferedBytes` (strict
+	// greater-than), so a cap of exactly 3 × per-event-size lets a
+	// 3-envelope batch through and rejects any batch that would push
+	// the total over.
 	const perEvent = 1024 + envelopeOverhead
 	q := newTestQueue(t, flushQueueConfig{
 		FlushInterval:     50 * time.Millisecond,
@@ -515,10 +534,104 @@ func TestFlushQueue_DropsWhenByteCapReached(t *testing.T) {
 		MaxBufferedBytes:  3 * perEvent,
 	}, sink, store)
 
-	// 3 events fit, the 4th doesn't fit by bytes.
+	// First Push of 4 events: 3 would fit but the 4th overshoots, so
+	// under all-or-nothing the ENTIRE batch of 4 is dropped.
 	q.Push([]eventEnvelope{mkBig("a"), mkBig("b"), mkBig("c"), mkBig("d")})
+	if got := q.pendingCount(); got != 0 {
+		t.Fatalf("after over-cap Push: pending=%d want 0 (whole batch dropped)", got)
+	}
+
+	// Second Push of 3 events fits exactly under the byte cap and is
+	// retained atomically.
+	q.Push([]eventEnvelope{mkBig("e"), mkBig("f"), mkBig("g")})
 	if got := q.pendingCount(); got != 3 {
-		t.Fatalf("pending=%d want 3 (byte cap drops the 4th)", got)
+		t.Fatalf("after fitting Push: pending=%d want 3", got)
+	}
+}
+
+// TestFlushQueue_AllOrNothingPreservesFileOffsetCorrectness is the
+// core NEURA-655 safety test. It proves that when an incoming Push is
+// dropped because the buffer is full, the file's on-disk SyncedOffset
+// is NOT advanced past the dropped envelopes' byte range.
+//
+// Setup: one file with two distinct shipRange-style Pushes:
+//  1. Push A: envelopes from byte range [0, 100], EndOffset=100. Fits.
+//  2. Push B: envelopes from byte range [100, 200], EndOffset=200.
+//     The cap is sized so this push does NOT fit and is dropped atomically.
+//
+// After draining we should see SyncedOffset=100 (A's bytes shipped) and
+// NOT 200 (B's bytes never shipped, must be re-parseable on next tick).
+//
+// Pre-NEURA-655 the buggy per-envelope drop loop could partially append
+// Push B, ship a subset, and write SyncedOffset=200 — silently losing
+// the dropped envelopes' bytes from [100, 200].
+func TestFlushQueue_AllOrNothingPreservesFileOffsetCorrectness(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+
+	// Cap at 3 envelopes. Push A (3 envelopes) fits exactly; Push B
+	// (any envelopes added on top) would overflow.
+	q := newTestQueue(t, flushQueueConfig{
+		FlushInterval:     time.Hour, // we drive draining manually
+		MaxEventsPerBatch: 1000,
+		MaxBufferedEvents: 3,
+		MaxBufferedBytes:  1 << 30,
+	}, sink, store)
+
+	// Push A: 3 envelopes covering source bytes [0, 100], all sharing
+	// EndOffset=100 (shipRange stamps one offset per Push).
+	pushA := []eventEnvelope{
+		makeEnvelope("claude", "/f", 1, 200, 100, "s", "a1"),
+		makeEnvelope("claude", "/f", 1, 200, 100, "s", "a2"),
+		makeEnvelope("claude", "/f", 1, 200, 100, "s", "a3"),
+	}
+	q.Push(pushA)
+	if got := q.pendingCount(); got != 3 {
+		t.Fatalf("after Push A: pending=%d want 3", got)
+	}
+
+	// Push B: 3 envelopes covering source bytes [100, 200], sharing
+	// EndOffset=200. With the buffer already at cap=3, the entire
+	// Push B must be dropped atomically.
+	pushB := []eventEnvelope{
+		makeEnvelope("claude", "/f", 1, 200, 200, "s", "b1"),
+		makeEnvelope("claude", "/f", 1, 200, 200, "s", "b2"),
+		makeEnvelope("claude", "/f", 1, 200, 200, "s", "b3"),
+	}
+	q.Push(pushB)
+	if got := q.pendingCount(); got != 3 {
+		t.Fatalf("after Push B (over cap): pending=%d want 3 (B dropped wholesale)", got)
+	}
+
+	// Drain. Push A's envelopes ship; their shared EndOffset (100)
+	// is what gets written to state.
+	if err := q.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// Sink must have received exactly the 3 envelopes from Push A.
+	if got := len(sink.allEvents()); got != 3 {
+		t.Fatalf("sink received %d events, want 3 (only Push A should have shipped)", got)
+	}
+	for _, ev := range sink.allEvents() {
+		switch ev.IdempotencyKey {
+		case "a1", "a2", "a3":
+			// expected
+		default:
+			t.Fatalf("unexpected shipped event %q — Push B should have been dropped wholesale", ev.IdempotencyKey)
+		}
+	}
+
+	// The critical assertion: SyncedOffset is exactly 100, NOT 200.
+	// If the old per-envelope drop loop had been in play, Push B could
+	// have leaked one envelope through, ridden a successful ship, and
+	// advanced the offset to 200 — losing the dropped envelopes' bytes.
+	got, ok := store.Get("claude", "/f")
+	if !ok {
+		t.Fatalf("expected state for /f, found none")
+	}
+	if got.SyncedOffset != 100 {
+		t.Fatalf("SyncedOffset=%d want 100 — advancing past dropped envelopes' bytes would lose them on next tick", got.SyncedOffset)
 	}
 }
 
