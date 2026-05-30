@@ -33,6 +33,10 @@ type Config struct {
 	SnapshotInterval  time.Duration `json:"-"`
 	SnapshotIntervalS int           `json:"snapshot_interval_seconds"`
 
+	// Hostname sent in POST /api/telemetry/devices/register; left empty
+	// the daemon falls back to os.Hostname() at startup.
+	Hostname string `json:"hostname,omitempty"`
+
 	CwdResolver CwdResolverConfig `json:"cwd_resolver"`
 
 	Conductor ConductorConfig `json:"conductor"`
@@ -113,6 +117,9 @@ func Load() (*Config, error) {
 func defaults() *Config {
 	home, _ := os.UserHomeDir()
 	return &Config{
+		// Default to production Neura. Override with CODE_TELEMETRY_NEURA_URL
+		// for staging or a self-hosted instance.
+		NeuraBaseURL:      "https://api.neura.abhirupghosh.com",
 		ClaudeRoot:        filepath.Join(home, ".claude", "projects"),
 		CodexRoot:         filepath.Join(home, ".codex", "sessions"),
 		CodexSQLitePath:   filepath.Join(home, ".codex", "logs_2.sqlite"),
@@ -126,13 +133,21 @@ func defaults() *Config {
 			TTLHours:        6,
 			BackfillMinutes: 15,
 			GitTimeoutS:     5,
-			UploadEnabled:   true,
-			StatePath:       filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
+			// UploadEnabled stays false by default until the
+			// /api/telemetry/cwd-context endpoint lands on Neura
+			// (NEURA-646 followup). Resolver still runs locally to
+			// keep cwd state warm; just doesn't ship.
+			UploadEnabled: false,
+			StatePath:     filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
 		},
 		Conductor: ConductorConfig{
-			Enabled:             true,
-			PollMinutes:         15,
-			UploadEnabled:       true,
+			Enabled:     true,
+			PollMinutes: 15,
+			// UploadEnabled stays false by default until the
+			// /api/telemetry/conductor-session-meta endpoint lands
+			// on Neura (NEURA-647 followup). Reader still runs and
+			// surfaces local state; just doesn't ship.
+			UploadEnabled:       false,
 			IncludeAttachments:  true,
 			IncludeDiffComments: false,
 			StatePath:           filepath.Join(userStateDir(), "code-telemetry", "conductor.json"),

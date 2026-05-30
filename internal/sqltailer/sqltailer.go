@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -64,53 +63,29 @@ func (t *Tailer) stateKey() string {
 	return filepath.Clean(t.cfg.DBPath) + "::" + t.cfg.Table
 }
 
-// Sync ships every row with id > last_synced_id, in BatchSize-sized chunks.
-// Returns the number of rows shipped in this call.
+// Sync is a no-op pending NEURA-648.
+//
+// The previous chunk-byte endpoint (POST /api/telemetry/claude-codex)
+// is gone. Projecting the Codex SQLite “logs“ row schema onto Neura's
+// 12 canonical event types is its own ticket (NEURA-648). Until then we
+// MUST NOT advance the per-tailer high-watermark in state.json — doing
+// so would silently skip every row written between this PR merging and
+// NEURA-648 shipping, with no recovery path short of editing state.json
+// by hand. We also MUST NOT return a non-zero "shipped" count: the
+// caller logs “"sql rows shipped" rows=N“ and an inflated number
+// makes the operator believe data reached Neura when it didn't.
+//
+// The store/uploader/db handles are still required by the signature so
+// the daemon wiring stays stable; we intentionally don't read or write
+// any of them here. ctx is checked once so a cancellation during a
+// busy daemon loop still surfaces promptly.
 func (t *Tailer) Sync(ctx context.Context, store *state.Store, up *uploader.Client) (int, error) {
-	prev, _ := store.Get(t.cfg.Source, t.stateKey())
-	lastID := prev.SyncedOffset
-	totalShipped := 0
-
-	for {
-		rows, lastSeen, err := t.readBatch(ctx, lastID)
-		if err != nil {
-			return totalShipped, err
-		}
-		if len(rows) == 0 {
-			return totalShipped, nil
-		}
-
-		body, err := encodeJSONL(rows)
-		if err != nil {
-			return totalShipped, err
-		}
-
-		err = up.Upload(ctx, uploader.Chunk{
-			Source:      t.cfg.Source,
-			SessionID:   t.cfg.Table,
-			Path:        t.cfg.DBPath,
-			OffsetStart: lastID,
-			OffsetEnd:   lastSeen,
-			Data:        body,
-		})
-		if err != nil {
-			return totalShipped, err
-		}
-
-		totalShipped += len(rows)
-		lastID = lastSeen
-		store.Put(state.FileState{
-			Source:       t.cfg.Source,
-			Path:         t.stateKey(),
-			SyncedOffset: lastID,
-			Size:         lastID,
-			LastSyncedAt: time.Now().UTC(),
-		})
-
-		if len(rows) < t.cfg.BatchSize {
-			return totalShipped, nil
-		}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
+	_ = store
+	_ = up
+	return 0, nil
 }
 
 func (t *Tailer) readBatch(ctx context.Context, afterID int64) (rows []map[string]any, lastSeen int64, err error) {

@@ -130,7 +130,7 @@ if [[ -f "$CFG_PATH" ]]; then
   log "==> keeping existing config at $CFG_PATH"
 else
   log "==> writing fresh config to $CFG_PATH"
-  neura_url="$(prompt 'Neura base URL' 'https://neura.abhirupghosh.com')"
+  neura_url="$(prompt 'Neura base URL' 'https://api.neura.abhirupghosh.com')"
   api_key="$(prompt_secret 'Neura API key (leave empty to configure later)')"
   cwd_enabled_default="true"
   if prompt_yes_no "Enable cwd-resolver?" "y"; then cwd_enabled="true"; else cwd_enabled="false"; fi

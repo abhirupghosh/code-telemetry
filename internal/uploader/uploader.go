@@ -1,10 +1,25 @@
+// Package uploader ships parsed telemetry events to Neura's
+// /api/telemetry/* endpoints.
+//
+// Two endpoints are live today (NEURA-644, merged 2026-05-30):
+//
+//   - POST /api/telemetry/devices/register  — RegisterDevice
+//   - POST /api/telemetry/events            — UploadEventBatch
+//
+// Two endpoints are referenced by the cwd-resolver and conductor reader
+// but are NOT yet implemented server-side. The corresponding methods
+// here (UploadCwdContext, UploadConductorSessionMeta) intentionally
+// return EndpointNotFoundError immediately, which the callers translate
+// into "graceful-degrade to local-only". When the server ships those
+// endpoints (NEURA-646 / NEURA-647 follow-ups) the stubs grow real bodies.
+//
+// The previous /api/telemetry/claude-codex raw-chunk endpoint is gone:
+// Neura now expects daemon-parsed events keyed by `idempotency_key`.
 package uploader
 
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,13 +60,44 @@ type RetryConfig struct {
 	MaxDelay    time.Duration
 }
 
-type Chunk struct {
-	Source      string
-	SessionID   string
-	Path        string
-	OffsetStart int64
-	OffsetEnd   int64
-	Data        []byte
+// EventUpload is one row of the POST /api/telemetry/events batch payload.
+// Mirrors Neura's TelemetryEventRepository.insert_batch input. Payload is
+// the original JSONL line/event preserved verbatim so server-side
+// derivation (tool_name, semantic_category, MCP parsing, ...) can run
+// against canonical bytes rather than a lossy daemon projection.
+type EventUpload struct {
+	ExternalSessionID string          `json:"external_session_id"`
+	Tool              string          `json:"tool"` // "claude" or "codex"
+	Type              string          `json:"type"` // one of the 12 enum values
+	OccurredAt        time.Time       `json:"occurred_at"`
+	IdempotencyKey    string          `json:"idempotency_key"`
+	Payload           json.RawMessage `json:"payload,omitempty"`
+}
+
+// RegisterDeviceRequest matches POST /api/telemetry/devices/register.
+type RegisterDeviceRequest struct {
+	Hostname      string `json:"hostname"`
+	OS            string `json:"os,omitempty"`
+	DaemonVersion string `json:"daemon_version,omitempty"`
+}
+
+// RegisterDeviceResponse mirrors the server's response body.
+type RegisterDeviceResponse struct {
+	DeviceID string `json:"device_id"`
+}
+
+// EventBatchRequest matches POST /api/telemetry/events.
+type EventBatchRequest struct {
+	DeviceID string        `json:"device_id,omitempty"`
+	Events   []EventUpload `json:"events"`
+}
+
+// EventBatchResponse mirrors the server's response body. `accepted` is the
+// count of newly-inserted rows; `deduped` is the count of events the
+// server's idempotency_key UNIQUE constraint rejected (replay-safe).
+type EventBatchResponse struct {
+	Accepted int `json:"accepted"`
+	Deduped  int `json:"deduped"`
 }
 
 type Client struct {
@@ -89,15 +135,10 @@ func (c *Client) SetRetryConfig(rc RetryConfig) {
 	}
 }
 
-func pathHash(p string) string {
-	sum := sha256.Sum256([]byte(p))
-	return hex.EncodeToString(sum[:])
-}
-
 // stopRetry is a sentinel wrapper a caller returns from the doWithRetry op
-// when it wants to surface a typed permanent error (EndpointNotFoundError,
-// PermanentUploadError) WITHOUT having the retry loop classify by status.
-// The wrapped error is returned verbatim and errors.As/errors.Is keep working.
+// when it wants to surface a typed permanent error WITHOUT having the
+// retry loop classify by status. The wrapped error is returned verbatim
+// and errors.As/errors.Is keep working.
 type stopRetry struct{ err error }
 
 func (s stopRetry) Error() string { return s.err.Error() }
@@ -139,30 +180,28 @@ func parseRetryAfter(h string, now time.Time) (time.Duration, bool) {
 
 // computeBackoff returns the sleep duration for a given zero-based attempt
 // number using exponential growth with full jitter in [0.5x, 1.5x], capped
-// at MaxDelay. Pulled out for clarity and to make the math testable.
+// at MaxDelay.
 func (c *Client) computeBackoff(attempt int) time.Duration {
 	base := c.retry.BaseDelay
 	if base <= 0 {
 		base = defaultBaseDelay
 	}
-	max := c.retry.MaxDelay
-	if max <= 0 {
-		max = defaultMaxDelay
+	maxD := c.retry.MaxDelay
+	if maxD <= 0 {
+		maxD = defaultMaxDelay
 	}
-	// Guard against shift overflow on absurd attempt counts.
 	shift := attempt
 	if shift > 30 {
 		shift = 30
 	}
 	d := base * (1 << shift)
-	if d <= 0 || d > max {
-		d = max
+	if d <= 0 || d > maxD {
+		d = maxD
 	}
-	// Full jitter in [0.5, 1.5].
 	jitter := 0.5 + mathrand.Float64()
 	scaled := time.Duration(float64(d) * jitter)
-	if scaled > max {
-		scaled = max
+	if scaled > maxD {
+		scaled = maxD
 	}
 	if scaled <= 0 {
 		scaled = base
@@ -171,11 +210,8 @@ func (c *Client) computeBackoff(attempt int) time.Duration {
 }
 
 // sleepWithCtx sleeps for d or returns ctx.Err() if the context fires first.
-// Returning ctx.Err() lets the caller propagate cancellation without
-// wrapping, preserving errors.Is(err, context.Canceled) behavior.
 func sleepWithCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
-		// Still respect context cancellation for zero-duration sleeps.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -198,25 +234,15 @@ func sleepWithCtx(ctx context.Context, d time.Duration) error {
 //
 // op MUST return either (resp, nil) on a completed HTTP round-trip or
 // (nil, err) on a transport error. The caller decides whether the response
-// is a success; doWithRetry only classifies for retry purposes.
-//
-// If op returns stopRetry{err}, the wrapped err is returned immediately —
-// this is how UploadCwdContext / UploadConductorSessionMeta surface their
-// typed PermanentUploadError / EndpointNotFoundError without the loop
-// reclassifying status codes.
-//
-// On retryable failure the response body is drained and closed so the
-// underlying connection can be reused for the next attempt.
+// is a success; doWithRetry only classifies for retry purposes. If op
+// returns stopRetry{err}, the wrapped err is returned immediately.
 func (c *Client) doWithRetry(ctx context.Context, op func() (*http.Response, error)) (*http.Response, error) {
 	maxAttempts := c.retry.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = defaultMaxAttempts
 	}
 
-	var (
-		lastErr  error
-		lastResp *http.Response
-	)
+	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -224,17 +250,14 @@ func (c *Client) doWithRetry(ctx context.Context, op func() (*http.Response, err
 
 		resp, err := op()
 		if err != nil {
-			// stopRetry: caller already produced a typed permanent error.
 			var sr stopRetry
 			if errors.As(err, &sr) {
 				return nil, sr.err
 			}
-			// Network/transport error → retryable. Honor ctx cancellation.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
 			lastErr = err
-			lastResp = nil
 			if attempt == maxAttempts-1 {
 				break
 			}
@@ -248,8 +271,6 @@ func (c *Client) doWithRetry(ctx context.Context, op func() (*http.Response, err
 			return resp, nil
 		}
 
-		// Retryable status. Decide delay (Retry-After wins if present),
-		// drain+close body so the connection can be pooled, then loop.
 		delay := c.computeBackoff(attempt)
 		if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 			if ra > c.retry.MaxDelay && c.retry.MaxDelay > 0 {
@@ -261,7 +282,6 @@ func (c *Client) doWithRetry(ctx context.Context, op func() (*http.Response, err
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		lastErr = fmt.Errorf("status %d: %s", resp.StatusCode, bytes.TrimSpace(bodySnippet))
-		lastResp = resp
 
 		if attempt == maxAttempts-1 {
 			break
@@ -274,29 +294,30 @@ func (c *Client) doWithRetry(ctx context.Context, op func() (*http.Response, err
 	if lastErr == nil {
 		lastErr = fmt.Errorf("retry exhausted after %d attempts", maxAttempts)
 	}
-	if lastResp != nil {
-		return nil, fmt.Errorf("upload retry exhausted after %d attempts: %w", maxAttempts, lastErr)
-	}
 	return nil, fmt.Errorf("upload retry exhausted after %d attempts: %w", maxAttempts, lastErr)
 }
 
-func (c *Client) Upload(ctx context.Context, ch Chunk) error {
-	url := c.baseURL + "/api/telemetry/claude-codex"
+// postJSON is the common path for both telemetry endpoints: marshal body,
+// send with bearer auth, retry on 429/5xx, parse the JSON response into
+// dst (any pointer). On any non-2xx the body snippet is included in the
+// error.
+func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) error {
+	url := c.baseURL + path
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal %s body: %w", path, err)
+	}
 
 	resp, err := c.doWithRetry(ctx, func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(ch.Data))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
 		if err != nil {
 			return nil, stopRetry{err: err}
 		}
-		req.Header.Set("Content-Type", "application/x-ndjson")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("User-Agent", userAgent())
 		req.Header.Set("X-Telemetry-Client-Version", version.Version)
-		req.Header.Set("X-Telemetry-Source", ch.Source)
-		req.Header.Set("X-Telemetry-Session-Id", ch.SessionID)
-		req.Header.Set("X-Telemetry-Path-Hash", pathHash(ch.Path))
-		req.Header.Set("X-Telemetry-Offset-Start", strconv.FormatInt(ch.OffsetStart, 10))
-		req.Header.Set("X-Telemetry-Offset-End", strconv.FormatInt(ch.OffsetEnd, 10))
 		return c.hc.Do(req)
 	})
 	if err != nil {
@@ -304,134 +325,68 @@ func (c *Client) Upload(ctx context.Context, ch Chunk) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("upload %s [%d-%d]: %s: %s",
-			ch.SessionID, ch.OffsetStart, ch.OffsetEnd, resp.Status, body)
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("POST %s: %s: %s", path, resp.Status, bytes.TrimSpace(snippet))
 	}
-	io.Copy(io.Discard, resp.Body)
+	if dst == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		return fmt.Errorf("decode %s response: %w", path, err)
+	}
 	return nil
 }
 
-// UploadCwdContext ships a single resolved cwd entry to Neura. The status
-// code is translated into typed errors so the resolver can apply policy:
-//
-//	404            → cwdresolver.EndpointNotFoundError (degrade to local-only)
-//	other 4xx      → cwdresolver.PermanentUploadError  (log, don't retry)
-//	5xx / network  → plain error                       (retry on next backfill)
-//
-// 429 and 5xx are retried in-process with exponential backoff (honoring
-// Retry-After) before the plain error is returned, so the resolver's
-// per-tick retry only fires for sustained outages.
+// RegisterDevice upserts the (user, hostname) binding on Neura and returns
+// the canonical device_id. Safe to call repeatedly — the server UPSERTs
+// and bumps last_seen_at on each call, so this doubles as a heartbeat.
+func (c *Client) RegisterDevice(ctx context.Context, req RegisterDeviceRequest) (string, error) {
+	if req.Hostname == "" {
+		return "", errors.New("hostname is required for device registration")
+	}
+	var out RegisterDeviceResponse
+	if err := c.postJSON(ctx, "/api/telemetry/devices/register", req, &out); err != nil {
+		return "", err
+	}
+	if out.DeviceID == "" {
+		return "", errors.New("server returned empty device_id")
+	}
+	return out.DeviceID, nil
+}
+
+// UploadEventBatch ships one batch of parsed telemetry events. deviceID is
+// optional — pass an empty string when the daemon hasn't successfully
+// registered yet; the server still accepts the batch and just doesn't
+// stamp telemetry_sessions.device_id. Returns the server's accepted +
+// deduped counts (replay-safe via idempotency_key).
+func (c *Client) UploadEventBatch(ctx context.Context, deviceID string, events []EventUpload) (EventBatchResponse, error) {
+	if len(events) == 0 {
+		return EventBatchResponse{}, nil
+	}
+	var out EventBatchResponse
+	if err := c.postJSON(ctx, "/api/telemetry/events", EventBatchRequest{
+		DeviceID: deviceID,
+		Events:   events,
+	}, &out); err != nil {
+		return EventBatchResponse{}, err
+	}
+	return out, nil
+}
+
+// UploadCwdContext is a graceful-degrade stub: the
+// /api/telemetry/cwd-context endpoint is not yet implemented server-side
+// (NEURA-646 follow-up). Returning EndpointNotFoundError lets the
+// cwd-resolver disable upload and fall back to local-only state — the
+// same code path that fires when the server returns 404 in production.
 func (c *Client) UploadCwdContext(ctx context.Context, entry cwdresolver.CwdContextEntry) error {
-	url := c.baseURL + "/api/telemetry/cwd-context"
-	body, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-
-	resp, err := c.doWithRetry(ctx, func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-		if err != nil {
-			return nil, stopRetry{err: err}
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		req.Header.Set("User-Agent", userAgent())
-		req.Header.Set("X-Telemetry-Client-Version", version.Version)
-		req.Header.Set("X-Telemetry-Cwd-Hash", entry.CwdHash)
-		req.Header.Set("X-Telemetry-Captured-At", entry.CapturedAt.UTC().Format(time.RFC3339))
-		req.Header.Set("X-Telemetry-Resolver-Version", strconv.Itoa(entry.ResolverVersion))
-
-		resp, doErr := c.hc.Do(req)
-		if doErr != nil {
-			return nil, doErr
-		}
-		// Translate permanent 4xx into typed errors here, BEFORE the retry
-		// loop sees the status, so the typed identity survives unmolested.
-		if resp.StatusCode == http.StatusNotFound {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return nil, stopRetry{err: cwdresolver.EndpointNotFoundError{URL: url}}
-		}
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-			buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return nil, stopRetry{err: cwdresolver.PermanentUploadError{Status: resp.StatusCode, Body: string(buf)}}
-		}
-		return resp, nil
-	})
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("upload cwd-context: %s: %s", resp.Status, buf)
-	}
-	io.Copy(io.Discard, resp.Body)
-	return nil
+	return cwdresolver.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/cwd-context"}
 }
 
-// UploadConductorSessionMeta ships one Conductor session-metadata
-// document to Neura. Mirrors UploadCwdContext's error policy so the
-// conductor reader can apply identical graceful-degrade rules:
-//
-//	404            → conductor.EndpointNotFoundError (degrade to local-only)
-//	other 4xx      → conductor.PermanentUploadError  (log, don't retry)
-//	5xx / network  → plain error                     (retry on next poll)
-//
-// The idempotency key passed in is sha256(claude_session_id + ':' +
-// RFC3339Nano) — see conductor.idempotencyKey. The backend should
-// upsert keyed on this header so a daemon restart that replays
-// already-emitted rows is a no-op. The in-process retry loop honors
-// Retry-After on 429 / 503 responses; the idempotency key makes
-// duplicated POSTs from a retry safe by construction.
+// UploadConductorSessionMeta is a graceful-degrade stub: the
+// /api/telemetry/conductor-session-meta endpoint is not yet implemented
+// server-side (NEURA-647 follow-up). Mirrors UploadCwdContext's policy so
+// the conductor reader degrades to local-only without code changes.
 func (c *Client) UploadConductorSessionMeta(ctx context.Context, entry conductor.ConductorSessionMeta, idempotencyKey string) error {
-	url := c.baseURL + "/api/telemetry/conductor-session-meta"
-	body, err := json.Marshal(entry)
-	if err != nil {
-		return err
-	}
-
-	resp, err := c.doWithRetry(ctx, func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-		if err != nil {
-			return nil, stopRetry{err: err}
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-		req.Header.Set("User-Agent", userAgent())
-		req.Header.Set("X-Telemetry-Client-Version", version.Version)
-		req.Header.Set("X-Telemetry-Idempotency-Key", idempotencyKey)
-		req.Header.Set("X-Telemetry-Reader-Version", strconv.Itoa(entry.ReaderVersion))
-		req.Header.Set("X-Telemetry-Captured-At", entry.CapturedAt.UTC().Format(time.RFC3339))
-
-		resp, doErr := c.hc.Do(req)
-		if doErr != nil {
-			return nil, doErr
-		}
-		if resp.StatusCode == http.StatusNotFound {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return nil, stopRetry{err: conductor.EndpointNotFoundError{URL: url}}
-		}
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
-			buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return nil, stopRetry{err: conductor.PermanentUploadError{Status: resp.StatusCode, Body: string(buf)}}
-		}
-		return resp, nil
-	})
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		buf, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("upload conductor-session-meta: %s: %s", resp.Status, buf)
-	}
-	io.Copy(io.Discard, resp.Body)
-	return nil
+	return conductor.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/conductor-session-meta"}
 }

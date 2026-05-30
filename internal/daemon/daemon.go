@@ -8,17 +8,21 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
+	"github.com/abhirupghosh/code-telemetry/internal/parser"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
 	"github.com/abhirupghosh/code-telemetry/internal/sqltailer"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
 	"github.com/abhirupghosh/code-telemetry/internal/uploader"
+	"github.com/abhirupghosh/code-telemetry/internal/version"
 	"github.com/abhirupghosh/code-telemetry/internal/watcher"
 )
 
@@ -32,13 +36,27 @@ type Daemon struct {
 	resolver *cwdresolver.Resolver
 	conduct  *conductor.Reader
 
+	// deviceID is the canonical Neura device_id stamped on every event
+	// batch. Empty until RegisterDevice succeeds; the server still
+	// accepts batches without it (sessions just don't get linked back
+	// to a device row). Atomic so the register-goroutine and the
+	// event-shipping goroutine can read/write concurrently.
+	deviceID atomic.Pointer[string]
+
 	flushOnce sync.Once
 	// wg tracks background goroutines launched in Run (cwd resolver,
-	// conductor reader). Run waits on this — with a bounded deadline — on
-	// shutdown so the daemon doesn't return while those readers are still
-	// touching their state files or uploader.
+	// conductor reader, device-register loop). Run waits on this — with
+	// a bounded deadline — on shutdown so the daemon doesn't return
+	// while those readers are still touching their state files or
+	// uploader.
 	wg sync.WaitGroup
 }
+
+// deviceRegisterInterval is how often we re-register with Neura. The
+// server treats the call as both registration and heartbeat, so this
+// also keeps telemetry_devices.last_seen_at fresh. 5 minutes matches
+// the daemon's broader 5-minute upload cadence.
+const deviceRegisterInterval = 5 * time.Minute
 
 // inodeOfFn is a thin test seam over inodeOf so tests can simulate
 // platforms where Sys() doesn't return *syscall.Stat_t (overlayfs,
@@ -189,6 +207,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer w.Close()
+
+	// Register with Neura up front (best-effort), then keep heartbeating.
+	// Empty deviceID is fine on failure — UploadEventBatch sends an empty
+	// device_id which the server tolerates.
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.runDeviceRegister(ctx)
+	}()
 
 	if d.resolver != nil {
 		d.wg.Add(1)
@@ -390,9 +417,14 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 	})
 }
 
-// shipRange uploads [start, end) of path in newline-bounded chunks up to
-// MaxBatchBytes each. Returns the new synced offset — never past the last
-// newline in the file, so trailing partial writes are re-read next time.
+// shipRange reads [start, end) of path, parses each JSONL line into the
+// canonical Event shape, batches up to MaxBatchBytes worth, and POSTs to
+// /api/telemetry/events. Returns the new synced offset — never past the
+// last newline in the file, so trailing partial writes are re-read next
+// time.
+//
+// Parse errors are logged but do not abort the batch: one bad line
+// shouldn't black-hole the rest of a transcript.
 func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -418,37 +450,144 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 
 	// Hand the freshly-read bytes to the cwd resolver before we ship —
 	// this is the inline trigger that catches cwds while their dirs are
-	// still likely to exist on disk.
+	// still likely to exist on disk. Even though the resolver no longer
+	// uploads (server endpoint pending), the local state file still
+	// powers future server-side enrichment when NEURA-646 lands.
 	if d.resolver != nil {
 		d.resolver.Observe(buf)
 	}
 
-	sessionID := src.SessionID(path)
-	offset := start
-	for len(buf) > 0 {
-		chunk := buf
-		if len(chunk) > d.cfg.MaxBatchBytes {
-			c := bytes.LastIndexByte(chunk[:d.cfg.MaxBatchBytes], '\n')
-			if c < 0 {
-				c = len(chunk) - 1
-			}
-			chunk = chunk[:c+1]
-		}
-		next := offset + int64(len(chunk))
-		if err := d.up.Upload(ctx, uploader.Chunk{
-			Source:      src.Name,
-			SessionID:   sessionID,
-			Path:        path,
-			OffsetStart: offset,
-			OffsetEnd:   next,
-			Data:        chunk,
-		}); err != nil {
-			return offset, err
-		}
-		offset = next
-		buf = buf[len(chunk):]
+	tool, ok := toolFromSourceName(src.Name)
+	if !ok {
+		// Non-transcript source (e.g. codex-sqlite); shipRange isn't
+		// the right path. Caller shouldn't have routed here, but
+		// guard rather than fan out a bogus tool to the server.
+		return start + int64(len(buf)), nil
 	}
-	return offset, nil
+	sessionID := src.SessionID(path)
+	events, perr := parser.Parse(tool, sessionID, buf)
+	scannerFailed := false
+	for _, e := range perr {
+		d.log.Warn("transcript parse error", "tool", e.Tool, "source", e.Source, "reason", e.Reason)
+		if e.IsScannerError() {
+			scannerFailed = true
+		}
+	}
+	if scannerFailed {
+		// A scanner error means we may have lost bytes past the failure
+		// point in this window. The file offset MUST NOT advance: the
+		// giant line plus the next-newline tail would be silently
+		// skipped on the next read otherwise. Leave any events the
+		// scanner did emit before the failure unshipped here — they'll
+		// be re-parsed when we re-read the same window next tick. The
+		// idempotency_key on the server dedups the replay.
+		d.log.Warn("scanner error in window; refusing to advance file offset",
+			"path", path, "start", start, "end", end)
+		return start, nil
+	}
+	if len(events) == 0 {
+		return start + int64(len(buf)), nil
+	}
+
+	devicePtr := d.deviceID.Load()
+	var deviceID string
+	if devicePtr != nil {
+		deviceID = *devicePtr
+	}
+
+	// Batch events up to MaxBatchBytes-worth of payload bytes per
+	// request. Approximate sizing using payload byte length plus a
+	// small per-event envelope overhead — exactness doesn't matter,
+	// only "don't ship a 50MB body to a 4MB endpoint."
+	const envelopeOverhead = 256
+	batchLimit := d.cfg.MaxBatchBytes
+	if batchLimit <= 0 {
+		batchLimit = 4 * 1024 * 1024
+	}
+	// Hard cap on events per request — matches Neura's
+	// MAX_BATCH_SIZE = 1000 in api_telemetry.py. Hitting this returns
+	// 422 from the server, which the daemon would treat as permanent
+	// and lose the whole batch. Easier to chunk client-side.
+	const maxEventsPerBatch = 1000
+
+	// Inter-batch gap to keep a single laptop's catchup from thunder-
+	// herding Neura's rate limiter. Server allows ~10 req/s/user; we
+	// pace at slightly under that. Without this, the first run after
+	// install can blow through 200+ batches in 20s and earn a sustained
+	// 429-storm for the rest of the catchup. Steady-state traffic
+	// (5-min poll on the watcher loop) is well under the limit.
+	const interBatchDelay = 150 * time.Millisecond
+
+	var (
+		batch []uploader.EventUpload
+		size  int
+	)
+	first := true
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if !first {
+			// Pace successive batches so a single laptop's catchup
+			// doesn't lock itself out of Neura on the very first run.
+			// Respects ctx cancellation so shutdown stays prompt.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(interBatchDelay):
+			}
+		}
+		first = false
+		resp, err := d.up.UploadEventBatch(ctx, deviceID, batch)
+		if err != nil {
+			return err
+		}
+		d.log.Info("event batch shipped",
+			"tool", tool, "session", sessionID,
+			"accepted", resp.Accepted, "deduped", resp.Deduped,
+			"batch_size", len(batch))
+		batch = batch[:0]
+		size = 0
+		return nil
+	}
+
+	for _, ev := range events {
+		up := uploader.EventUpload{
+			ExternalSessionID: ev.ExternalSessionID,
+			Tool:              string(ev.Tool),
+			Type:              string(ev.Type),
+			OccurredAt:        ev.OccurredAt,
+			IdempotencyKey:    ev.IdempotencyKey,
+			Payload:           ev.Payload,
+		}
+		evSize := len(up.Payload) + envelopeOverhead
+		if len(batch) > 0 && (size+evSize > batchLimit || len(batch) >= maxEventsPerBatch) {
+			if err := flush(); err != nil {
+				return start, err
+			}
+		}
+		batch = append(batch, up)
+		size += evSize
+	}
+	if err := flush(); err != nil {
+		return start, err
+	}
+
+	return start + int64(len(buf)), nil
+}
+
+// toolFromSourceName maps the daemon's source name to the parser's Tool
+// enum. Returns false for sources that aren't JSONL transcripts
+// (codex-sqlite has its own path).
+func toolFromSourceName(name string) (parser.Tool, bool) {
+	switch name {
+	case "claude":
+		return parser.ToolClaude, true
+	case "codex":
+		return parser.ToolCodex, true
+	default:
+		return "", false
+	}
 }
 
 func (d *Daemon) openSQLTailers() []*sqltailer.Tailer {
@@ -483,6 +622,57 @@ func (d *Daemon) runSQLTailers(ctx context.Context, tailers []*sqltailer.Tailer)
 		}
 		if n > 0 {
 			d.log.Info("sql rows shipped", "rows", n)
+		}
+	}
+}
+
+// runDeviceRegister calls POST /api/telemetry/devices/register on
+// startup, then again every deviceRegisterInterval. The endpoint
+// doubles as a heartbeat (bumps telemetry_devices.last_seen_at) so we
+// don't need a separate ping. The result deviceID is stored atomically
+// for shipRange to pick up on the next batch.
+func (d *Daemon) runDeviceRegister(ctx context.Context) {
+	host := d.cfg.Hostname
+	if host == "" {
+		h, err := os.Hostname()
+		if err != nil {
+			d.log.Warn("os.Hostname failed; device registration skipped",
+				"err", err)
+			return
+		}
+		host = h
+	}
+	req := uploader.RegisterDeviceRequest{
+		Hostname:      host,
+		OS:            runtime.GOOS,
+		DaemonVersion: version.Version,
+	}
+
+	register := func() {
+		regCtx, cancel := context.WithTimeout(ctx, d.cfg.HTTPTimeout)
+		defer cancel()
+		id, err := d.up.RegisterDevice(regCtx, req)
+		if err != nil {
+			d.log.Warn("device registration failed",
+				"err", err, "hostname", host)
+			return
+		}
+		prev := d.deviceID.Load()
+		d.deviceID.Store(&id)
+		if prev == nil {
+			d.log.Info("device registered", "device_id", id, "hostname", host)
+		}
+	}
+
+	register()
+	t := time.NewTicker(deviceRegisterInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			register()
 		}
 	}
 }

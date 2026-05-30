@@ -1,0 +1,285 @@
+package parser
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+// -----------------------------------------------------------------------
+// Claude
+// -----------------------------------------------------------------------
+
+func TestParseClaude_MapsCanonicalTypes(t *testing.T) {
+	t.Parallel()
+	// Mirrors the real JSONL shape observed under ~/.claude/projects/.
+	// Each line targets one branch of the mapping table.
+	chunk := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:00.000Z","message":{"role":"user","content":"hi"}}`,
+		`{"type":"assistant","uuid":"u2","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}`,
+		`{"type":"system","uuid":"u3","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:02.000Z","content":"system note","subtype":"info"}`,
+		`{"type":"attachment","uuid":"u4","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:03.000Z","attachment":{"type":"hook_success","stdout":"ok"}}`,
+		`{"type":"attachment","uuid":"u5","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:04.000Z","attachment":{"type":"task_reminder","itemCount":3}}`,
+		// Should be SKIPPED — not in the 12-type contract:
+		`{"type":"file-history-snapshot","messageId":"m1","snapshot":{}}`,
+		`{"type":"bridge-session","sessionId":"sess-abc","bridgeSessionId":"x","lastSequenceNum":1}`,
+		`{"type":"ai-title","sessionId":"sess-abc","aiTitle":"foo"}`,
+		`{"type":"queue-operation","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:05.000Z","operation":"queue","content":"x"}`,
+		`{"type":"last-prompt","sessionId":"sess-abc","leafUuid":"u1"}`,
+	}, "\n") + "\n"
+
+	events, errs := Parse(ToolClaude, "sess-abc", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected parse errors: %+v", errs)
+	}
+	want := []EventType{
+		EventUserMessage,
+		EventAssistantMessage,
+		EventSystemMessage,
+		EventHookEvent,
+		EventPlanUpdate,
+	}
+	if len(events) != len(want) {
+		t.Fatalf("event count = %d, want %d (events: %+v)", len(events), len(want), events)
+	}
+	for i, e := range events {
+		if e.Type != want[i] {
+			t.Errorf("event[%d].Type = %s, want %s", i, e.Type, want[i])
+		}
+		if e.ExternalSessionID != "sess-abc" {
+			t.Errorf("event[%d].ExternalSessionID = %s", i, e.ExternalSessionID)
+		}
+		if e.Tool != ToolClaude {
+			t.Errorf("event[%d].Tool = %s", i, e.Tool)
+		}
+		if e.IdempotencyKey == "" {
+			t.Errorf("event[%d] missing idempotency_key", i)
+		}
+		if len(e.Payload) == 0 {
+			t.Errorf("event[%d] empty payload", i)
+		}
+		// payload must round-trip as JSON
+		var any map[string]any
+		if err := json.Unmarshal(e.Payload, &any); err != nil {
+			t.Errorf("event[%d] payload not valid JSON: %v", i, err)
+		}
+	}
+}
+
+func TestParseClaude_FallsBackToSessionIDWhenMissing(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"user","uuid":"u1","timestamp":"2026-05-30T12:00:00Z","message":{"role":"user","content":"hi"}}` + "\n"
+	events, _ := Parse(ToolClaude, "fallback-session", []byte(chunk))
+	if len(events) != 1 {
+		t.Fatalf("want 1 event, got %d", len(events))
+	}
+	if events[0].ExternalSessionID != "fallback-session" {
+		t.Errorf("ExternalSessionID = %s, want fallback-session", events[0].ExternalSessionID)
+	}
+}
+
+func TestParseClaude_DropsBadJSONButContinues(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Join([]string{
+		`{"type":"user","uuid":"u1","sessionId":"s","timestamp":"2026-05-30T12:00:00Z","message":{}}`,
+		`this is not json`,
+		`{"type":"assistant","uuid":"u2","sessionId":"s","timestamp":"2026-05-30T12:00:01Z","message":{}}`,
+	}, "\n") + "\n"
+	events, errs := Parse(ToolClaude, "s", []byte(chunk))
+	if len(events) != 2 {
+		t.Fatalf("expected 2 good events (bad line dropped), got %d", len(events))
+	}
+	if len(errs) != 1 {
+		t.Errorf("expected 1 parse error, got %d: %+v", len(errs), errs)
+	}
+}
+
+func TestParseClaude_BadTimestampDropsLine(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"user","uuid":"u","sessionId":"s","timestamp":"yesterday","message":{}}` + "\n"
+	events, errs := Parse(ToolClaude, "s", []byte(chunk))
+	if len(events) != 0 {
+		t.Fatalf("want 0 events, got %d", len(events))
+	}
+	if len(errs) != 1 {
+		t.Errorf("want 1 error, got %d", len(errs))
+	}
+}
+
+// History-file shape (~/.claude/history.jsonl). Each row is
+// {display, pastedContents, project, sessionId, timestamp:int (unix-ms)}
+// with NO top-level "type" field. The daemon tails this file alongside
+// the per-session JSONL, so the parser must tolerate it gracefully —
+// skip every row without surfacing parse errors.
+func TestParseClaude_HistoryFileShapeIsSkippedWithoutErrors(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Join([]string{
+		`{"display":"hi","pastedContents":{},"project":"-home-user","sessionId":"s","timestamp":1778652078288}`,
+		`{"display":"bye","pastedContents":{},"project":"-home-user","sessionId":"s","timestamp":1778652098334}`,
+	}, "\n") + "\n"
+	events, errs := Parse(ToolClaude, "history", []byte(chunk))
+	if len(events) != 0 {
+		t.Errorf("history rows should not produce events, got %d", len(events))
+	}
+	if len(errs) != 0 {
+		t.Errorf("history rows should not produce parse errors, got %d: %+v", len(errs), errs)
+	}
+}
+
+// Numeric timestamps should still be honoured for typed events — in
+// practice this happens when an old transcript was written by a Claude
+// build that used unix-millis. Belt-and-braces test against
+// parseClaudeTimestamp's int branch.
+func TestParseClaude_NumericTimestampIsAccepted(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"user","uuid":"u1","sessionId":"s","timestamp":1778652078288,"message":{"role":"user","content":"hi"}}` + "\n"
+	events, errs := Parse(ToolClaude, "s", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %+v", errs)
+	}
+	if len(events) != 1 {
+		t.Fatalf("want 1 event, got %d", len(events))
+	}
+	want := time.UnixMilli(1778652078288).UTC()
+	if !events[0].OccurredAt.Equal(want) {
+		t.Errorf("OccurredAt = %v, want %v", events[0].OccurredAt, want)
+	}
+}
+
+// -----------------------------------------------------------------------
+// Codex
+// -----------------------------------------------------------------------
+
+func TestParseCodex_MapsCanonicalTypes(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Join([]string{
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:33Z","payload":{"type":"user_message","text":"hi"}}`,
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:34Z","payload":{"type":"agent_message","text":"hello"}}`,
+		`{"type":"response_item","timestamp":"2026-05-25T15:24:35Z","payload":{"type":"function_call","name":"shell","arguments":"{}"}}`,
+		`{"type":"response_item","timestamp":"2026-05-25T15:24:36Z","payload":{"type":"function_call_output","output":"ok"}}`,
+		`{"type":"response_item","timestamp":"2026-05-25T15:24:37Z","payload":{"type":"message","role":"user","content":[]}}`,
+		`{"type":"response_item","timestamp":"2026-05-25T15:24:38Z","payload":{"type":"message","role":"assistant","content":[]}}`,
+		// SKIPPED — intra-tool bookkeeping
+		`{"type":"session_meta","timestamp":"2026-05-25T15:24:32Z","payload":{}}`,
+		`{"type":"turn_context","timestamp":"2026-05-25T15:24:32Z","payload":{}}`,
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:39Z","payload":{"type":"token_count","total":1234}}`,
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:40Z","payload":{"type":"task_complete"}}`,
+		`{"type":"response_item","timestamp":"2026-05-25T15:24:41Z","payload":{"type":"reasoning","text":"..."}}`,
+	}, "\n") + "\n"
+
+	events, errs := Parse(ToolCodex, "codex-sess-1", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected parse errors: %+v", errs)
+	}
+	want := []EventType{
+		EventUserMessage,
+		EventAssistantMessage,
+		EventToolCall,
+		EventToolResult,
+		EventUserMessage,
+		EventAssistantMessage,
+	}
+	if len(events) != len(want) {
+		t.Fatalf("event count = %d, want %d (events: %+v)", len(events), len(want), events)
+	}
+	for i, e := range events {
+		if e.Type != want[i] {
+			t.Errorf("event[%d].Type = %s, want %s", i, e.Type, want[i])
+		}
+		if e.Tool != ToolCodex {
+			t.Errorf("event[%d].Tool = %s, want codex", i, e.Tool)
+		}
+		if e.ExternalSessionID != "codex-sess-1" {
+			t.Errorf("event[%d].ExternalSessionID = %s", i, e.ExternalSessionID)
+		}
+		if e.IdempotencyKey == "" {
+			t.Errorf("event[%d] missing idempotency_key", i)
+		}
+	}
+}
+
+func TestParseCodex_BadJSONIsLoggedNotFatal(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Join([]string{
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:33Z","payload":{"type":"user_message"}}`,
+		`{ malformed`,
+		`{"type":"event_msg","timestamp":"2026-05-25T15:24:34Z","payload":{"type":"agent_message"}}`,
+	}, "\n") + "\n"
+	events, errs := Parse(ToolCodex, "s", []byte(chunk))
+	if len(events) != 2 {
+		t.Fatalf("want 2 events, got %d", len(events))
+	}
+	if len(errs) != 1 {
+		t.Errorf("want 1 parse error, got %d", len(errs))
+	}
+}
+
+// -----------------------------------------------------------------------
+// Idempotency key
+// -----------------------------------------------------------------------
+
+func TestMakeIdempotencyKey_IsStableAcrossReplays(t *testing.T) {
+	t.Parallel()
+	ts := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+	k1 := MakeIdempotencyKey("sess", EventUserMessage, ts, "uuid-1")
+	k2 := MakeIdempotencyKey("sess", EventUserMessage, ts, "uuid-1")
+	if k1 != k2 {
+		t.Errorf("same inputs produced different keys: %s vs %s", k1, k2)
+	}
+}
+
+func TestMakeIdempotencyKey_VariesWithEachInput(t *testing.T) {
+	t.Parallel()
+	ts := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)
+	base := MakeIdempotencyKey("sess", EventUserMessage, ts, "uuid-1")
+	if got := MakeIdempotencyKey("other", EventUserMessage, ts, "uuid-1"); got == base {
+		t.Error("session change did not change key")
+	}
+	if got := MakeIdempotencyKey("sess", EventAssistantMessage, ts, "uuid-1"); got == base {
+		t.Error("type change did not change key")
+	}
+	if got := MakeIdempotencyKey("sess", EventUserMessage, ts.Add(time.Second), "uuid-1"); got == base {
+		t.Error("timestamp change did not change key")
+	}
+	if got := MakeIdempotencyKey("sess", EventUserMessage, ts, "uuid-2"); got == base {
+		t.Error("intrinsic_id change did not change key")
+	}
+}
+
+func TestParse_UnknownTool(t *testing.T) {
+	t.Parallel()
+	events, errs := Parse(Tool("conductor"), "s", []byte("{}"))
+	if len(events) != 0 {
+		t.Errorf("expected no events for unknown tool, got %d", len(events))
+	}
+	if len(errs) != 1 {
+		t.Errorf("expected 1 error for unknown tool, got %d", len(errs))
+	}
+}
+
+// ParseError.IsScannerError is load-bearing: shipRange uses it to decide
+// whether the JSONL window is safe to ack. A false negative here would
+// silently advance the daemon's file offset past a too-long line,
+// dropping it permanently. Lock the discrimination down with a table
+// test so a future contributor doesn't accidentally widen the prefix.
+func TestParseError_IsScannerError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		reason string
+		want   bool
+	}{
+		{"scanner: bufio.Scanner: token too long", true},
+		{"scanner: any other tail", true},
+		{"json: unexpected end of input", false},
+		{"timestamp: empty timestamp", false},
+		{"unknown tool", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		got := ParseError{Reason: tc.reason}.IsScannerError()
+		if got != tc.want {
+			t.Errorf("IsScannerError(%q) = %v, want %v", tc.reason, got, tc.want)
+		}
+	}
+}
