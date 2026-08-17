@@ -12,8 +12,13 @@ import (
 )
 
 type Config struct {
-	NeuraBaseURL    string        `json:"neura_base_url"`
-	APIKey          string        `json:"api_key"`
+	NeuraBaseURL string `json:"neura_base_url"`
+	APIKey       string `json:"api_key"`
+	// NeuraUserID is the Neura users.id this host attributes sessions to.
+	// When set, the daemon signs X-User-Id with HMAC-SHA256(API key) —
+	// the same scheme the Next.js proxy uses — so API_AUTH_TOKEN works
+	// without a separate per-user token.
+	NeuraUserID     string        `json:"neura_user_id,omitempty"`
 	ClaudeRoot      string        `json:"claude_root"`
 	CodexRoot       string        `json:"codex_root"`
 	GrokRoot        string        `json:"grok_root"`
@@ -121,7 +126,7 @@ func Load() (*Config, error) {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
 	}
 	if c.APIKey == "" {
-		return nil, errors.New("api_key required (CODE_TELEMETRY_API_KEY)")
+		return nil, errors.New("api_key required (API_AUTH_TOKEN or CODE_TELEMETRY_API_KEY)")
 	}
 	c.NeuraBaseURL = strings.TrimRight(c.NeuraBaseURL, "/")
 	return c, nil
@@ -180,8 +185,19 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("CODE_TELEMETRY_NEURA_URL"); v != "" {
 		c.NeuraBaseURL = v
 	}
+	// Shared Neura org key first; a dedicated CODE_TELEMETRY_API_KEY still
+	// overrides when both are set (local override / tests).
+	if v := os.Getenv("API_AUTH_TOKEN"); v != "" && c.APIKey == "" {
+		c.APIKey = v
+	}
 	if v := os.Getenv("CODE_TELEMETRY_API_KEY"); v != "" {
 		c.APIKey = v
+	}
+	if v := os.Getenv("CODE_TELEMETRY_USER_ID"); v != "" {
+		c.NeuraUserID = v
+	}
+	if v := os.Getenv("TELEMETRY_DAEMON_USER_ID"); v != "" && c.NeuraUserID == "" {
+		c.NeuraUserID = v
 	}
 	if v := os.Getenv("CODE_TELEMETRY_FLUSH_INTERVAL"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {

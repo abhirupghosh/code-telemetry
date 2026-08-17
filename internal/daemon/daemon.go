@@ -97,6 +97,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		byDir[s.Root] = s
 	}
 	up := uploader.New(cfg.NeuraBaseURL, cfg.APIKey, cfg.HTTPTimeout)
+	up.SetActor(cfg.NeuraUserID)
 
 	d := &Daemon{
 		cfg:      cfg,
