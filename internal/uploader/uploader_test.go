@@ -138,24 +138,6 @@ func TestRegisterDevice_Success(t *testing.T) {
 	}
 }
 
-func TestRegisterDevice_SignsSharedNeuraActor(t *testing.T) {
-	t.Parallel()
-	srv, recorded := newRecordingServer(t, http.StatusOK, `{"device_id":"dev-1"}`)
-	c := New(srv.URL, "org-api-key", 5*time.Second)
-	c.SetActor("user-abc")
-	if _, err := c.RegisterDevice(context.Background(), RegisterDeviceRequest{Hostname: "box"}); err != nil {
-		t.Fatalf("RegisterDevice: %v", err)
-	}
-	got := recorded.Get(0)
-	if got.headers.Get("X-User-Id") != "user-abc" {
-		t.Fatalf("X-User-Id = %q", got.headers.Get("X-User-Id"))
-	}
-	want := signUserID("org-api-key", "user-abc")
-	if got.headers.Get("X-User-Id-Signature") != want {
-		t.Fatalf("signature = %q, want %q", got.headers.Get("X-User-Id-Signature"), want)
-	}
-}
-
 func TestRegisterDevice_RejectsEmptyHostname(t *testing.T) {
 	t.Parallel()
 	c := New("http://nope", "sk", 5*time.Second)

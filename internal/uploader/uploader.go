@@ -21,9 +21,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,7 +116,6 @@ type Stats struct {
 type Client struct {
 	baseURL string
 	apiKey  string
-	userID  string
 	hc      *http.Client
 	retry   RetryConfig
 
@@ -145,20 +141,6 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 	}
 	c.lastErr.Store("")
 	return c
-}
-
-// SetActor stamps the Neura user this host uploads as. When set, every
-// request carries X-User-Id + X-User-Id-Signature (HMAC-SHA256 of the
-// user id with the API key) so the shared API_AUTH_TOKEN can attribute
-// sessions without a separate per-user bearer.
-func (c *Client) SetActor(userID string) {
-	c.userID = strings.TrimSpace(userID)
-}
-
-func signUserID(apiKey, userID string) string {
-	mac := hmac.New(sha256.New, []byte(apiKey))
-	_, _ = mac.Write([]byte(userID))
-	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (c *Client) Stats() Stats {
@@ -390,10 +372,6 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) e
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("User-Agent", userAgent())
 		req.Header.Set("X-Telemetry-Client-Version", version.Version)
-		if c.userID != "" {
-			req.Header.Set("X-User-Id", c.userID)
-			req.Header.Set("X-User-Id-Signature", signUserID(c.apiKey, c.userID))
-		}
 		if gzipped {
 			req.Header.Set("Content-Encoding", "gzip")
 		}

@@ -32,21 +32,6 @@ func TestConfig_OldSchemaStillParses(t *testing.T) {
 	}
 }
 
-func TestApplyEnv_AcceptsSharedAPIAuthToken(t *testing.T) {
-	t.Setenv("API_AUTH_TOKEN", "shared-org-key")
-	t.Setenv("CODE_TELEMETRY_API_KEY", "")
-	t.Setenv("TELEMETRY_DAEMON_USER_ID", "user-1")
-	c := defaults()
-	c.NeuraBaseURL = "https://api.neura.abhirupghosh.com"
-	applyEnv(c)
-	if c.APIKey != "shared-org-key" {
-		t.Fatalf("APIKey = %q, want shared-org-key", c.APIKey)
-	}
-	if c.NeuraUserID != "user-1" {
-		t.Fatalf("NeuraUserID = %q, want user-1", c.NeuraUserID)
-	}
-}
-
 func TestConfig_DefaultsPopulatesExtraSources(t *testing.T) {
 	c := defaults()
 	if c.ExtraSources.ClaudeHistoryPath == "" {

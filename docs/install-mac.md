@@ -16,8 +16,9 @@ your Mac and ships parsed events to Neura's
 | Codex CLI | `~/.codex/sessions/**/*.jsonl` | rollout transcripts |
 | Conductor (Mac-only) | `~/Library/Application Support/com.conductor.app/conductor.db` | session metadata, linked Linear/GitHub IDs |
 
-On Neura the foundation (NEURA-644) is **live**: per-user `users.api_token`
-bearer auth, 12-type event enum, idempotent batches keyed by
+On Neura the foundation (NEURA-644) is **live**: per-user bearer tokens
+from `/api/me/api-tokens` (`user_api_tokens.token_hash` → `users.id`),
+12-type event enum, idempotent batches keyed by
 `sha256(external_session_id : type : occurred_at_rfc3339 : intrinsic_id)`.
 
 ## Hard safety rules
@@ -70,15 +71,12 @@ Expect output like `0.x.y-dirty (<commit-sha> <build-time>)`.
 
 ## Step 3 — Get your Neura API token
 
-The token is **per-user**. It's stored on `users.api_token` in Neura's Postgres.
-There are two ways to get one:
+The token is **per-user** and **is** the identity. Neura hashes it and
+maps `user_api_tokens.token_hash` → `users.id`. Mint one yourself:
 
-**Option A — Abhirup-tier convenience (works today)**: ask Abhirup to email/Slack
-the token for your `users.id`. He has access to the seed-script.
-
-**Option B — Self-service (preferred, once NEURA-650 lands)**: log in to the
-Neura web app, go to Settings → API Tokens, click "Generate token". Copy it
-once — it won't be shown again.
+Log in to the Neura web app, go to Settings → API Tokens, click
+"Generate token". Copy it once — it won't be shown again. Use that
+same token for the daemon **and** for any `/api/telemetry` queries.
 
 Store it in a temp env var for the next two steps:
 

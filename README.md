@@ -146,6 +146,16 @@ In `--non-interactive` mode the upgrade proceeds without prompting.
 Stops + disables the systemd unit, removes the binary, unit file, and
 (with confirmation) the config / state / cache directories.
 
+## Identity
+
+The bearer **is** the owner. `CODE_TELEMETRY_API_KEY` must be the same
+personal Neura token you use to query `/api/telemetry` (minted at
+`/api/me/api-tokens`). Neura hashes that token, looks it up in
+`user_api_tokens`, and stamps every session with that `users.id`.
+
+The shared org `API_AUTH_TOKEN` is not an identity. Do not put it in
+the daemon env.
+
 ## Configuration
 
 `~/.config/code-telemetry/config.json`:
@@ -153,7 +163,7 @@ Stops + disables the systemd unit, removes the binary, unit file, and
 | Field                                | Default                                      | Notes                                                       |
 | ------------------------------------ | -------------------------------------------- | ----------------------------------------------------------- |
 | `neura_base_url`                     | _required_                                   | Or `CODE_TELEMETRY_NEURA_URL`.                              |
-| `api_key`                            | _required_                                   | Prefer `CODE_TELEMETRY_API_KEY` in `env` file.              |
+| `api_key`                            | _required_                                   | Your personal Neura token (`CODE_TELEMETRY_API_KEY`).       |
 | `claude_root`                        | `~/.claude/projects`                         | Recursive watch root.                                       |
 | `codex_root`                         | `~/.codex/sessions`                          | Recursive watch root.                                       |
 | `codex_sqlite_path`                  | `~/.codex/logs_2.sqlite`                     | Tailed by row id.                                           |
