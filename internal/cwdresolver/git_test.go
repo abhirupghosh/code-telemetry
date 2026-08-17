@@ -448,6 +448,30 @@ func TestSafeToProbe_SymlinkResolution(t *testing.T) {
 	}
 }
 
+// TestIsUnsafePathPrefix_ResolvesPrefixSymlink: macOS t.TempDir() is
+// /var/folders/... which EvalSymlinks to /private/var/folders/.... A deny
+// prefix stored as the short form must still match the resolved path.
+func TestIsUnsafePathPrefix_ResolvesPrefixSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink semantics differ on windows")
+	}
+	real := filepath.Join(t.TempDir(), "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	orig := unsafePathPrefixes
+	unsafePathPrefixes = []string{link}
+	t.Cleanup(func() { unsafePathPrefixes = orig })
+
+	if !isUnsafePathPrefix(real) {
+		t.Fatalf("isUnsafePathPrefix(resolved target) = false, want true for symlink prefix")
+	}
+}
+
 // TestCheckGitOwnership_WorktreePointerToUnsafePath pins the prefix check
 // on the gitdir pointer target. We craft a .git file that says
 // `gitdir: /tmp/somewhere-evil`. The target is (by construction of the

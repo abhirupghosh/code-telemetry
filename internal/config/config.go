@@ -121,7 +121,7 @@ func Load() (*Config, error) {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
 	}
 	if c.APIKey == "" {
-		return nil, errors.New("api_key required (CODE_TELEMETRY_API_KEY)")
+		return nil, errors.New("api_key required (CODE_TELEMETRY_API_KEY = your Neura personal token)")
 	}
 	c.NeuraBaseURL = strings.TrimRight(c.NeuraBaseURL, "/")
 	return c, nil
