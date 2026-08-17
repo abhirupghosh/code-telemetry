@@ -21,7 +21,6 @@ func TestParseClaude_MapsCanonicalTypes(t *testing.T) {
 		`{"type":"system","uuid":"u3","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:02.000Z","content":"system note","subtype":"info"}`,
 		`{"type":"attachment","uuid":"u4","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:03.000Z","attachment":{"type":"hook_success","stdout":"ok"}}`,
 		`{"type":"attachment","uuid":"u5","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:04.000Z","attachment":{"type":"task_reminder","itemCount":3}}`,
-		// Should be SKIPPED — not in the 12-type contract:
 		`{"type":"file-history-snapshot","messageId":"m1","snapshot":{}}`,
 		`{"type":"bridge-session","sessionId":"sess-abc","bridgeSessionId":"x","lastSequenceNum":1}`,
 		`{"type":"ai-title","sessionId":"sess-abc","aiTitle":"foo"}`,
@@ -39,6 +38,11 @@ func TestParseClaude_MapsCanonicalTypes(t *testing.T) {
 		EventSystemMessage,
 		EventHookEvent,
 		EventPlanUpdate,
+		EventRaw,
+		EventRaw,
+		EventRaw,
+		EventRaw,
+		EventRaw,
 	}
 	if len(events) != len(want) {
 		t.Fatalf("event count = %d, want %d (events: %+v)", len(events), len(want), events)
@@ -95,15 +99,15 @@ func TestParseClaude_DropsBadJSONButContinues(t *testing.T) {
 	}
 }
 
-func TestParseClaude_BadTimestampDropsLine(t *testing.T) {
+func TestParseClaude_BadTimestampStillKept(t *testing.T) {
 	t.Parallel()
 	chunk := `{"type":"user","uuid":"u","sessionId":"s","timestamp":"yesterday","message":{}}` + "\n"
 	events, errs := Parse(ToolClaude, "s", []byte(chunk))
-	if len(events) != 0 {
-		t.Fatalf("want 0 events, got %d", len(events))
+	if len(errs) != 0 {
+		t.Fatalf("keep-all must not error a bad timestamp: %+v", errs)
 	}
-	if len(errs) != 1 {
-		t.Errorf("want 1 error, got %d", len(errs))
+	if len(events) != 1 {
+		t.Fatalf("want 1 kept event, got %d", len(events))
 	}
 }
 
@@ -119,11 +123,14 @@ func TestParseClaude_HistoryFileShapeIsSkippedWithoutErrors(t *testing.T) {
 		`{"display":"bye","pastedContents":{},"project":"-home-user","sessionId":"s","timestamp":1778652098334}`,
 	}, "\n") + "\n"
 	events, errs := Parse(ToolClaude, "history", []byte(chunk))
-	if len(events) != 0 {
-		t.Errorf("history rows should not produce events, got %d", len(events))
-	}
 	if len(errs) != 0 {
 		t.Errorf("history rows should not produce parse errors, got %d: %+v", len(errs), errs)
+	}
+	if len(events) != 2 {
+		t.Fatalf("keep-all ships history rows as raw_event, got %d", len(events))
+	}
+	if events[0].Type != EventRaw {
+		t.Errorf("history type = %s, want raw_event", events[0].Type)
 	}
 }
 
@@ -160,7 +167,6 @@ func TestParseCodex_MapsCanonicalTypes(t *testing.T) {
 		`{"type":"response_item","timestamp":"2026-05-25T15:24:36Z","payload":{"type":"function_call_output","output":"ok"}}`,
 		`{"type":"response_item","timestamp":"2026-05-25T15:24:37Z","payload":{"type":"message","role":"user","content":[]}}`,
 		`{"type":"response_item","timestamp":"2026-05-25T15:24:38Z","payload":{"type":"message","role":"assistant","content":[]}}`,
-		// SKIPPED — intra-tool bookkeeping
 		`{"type":"session_meta","timestamp":"2026-05-25T15:24:32Z","payload":{}}`,
 		`{"type":"turn_context","timestamp":"2026-05-25T15:24:32Z","payload":{}}`,
 		`{"type":"event_msg","timestamp":"2026-05-25T15:24:39Z","payload":{"type":"token_count","total":1234}}`,
@@ -179,6 +185,11 @@ func TestParseCodex_MapsCanonicalTypes(t *testing.T) {
 		EventToolResult,
 		EventUserMessage,
 		EventAssistantMessage,
+		EventSessionMeta,
+		EventTurnContext,
+		EventTokenUsage,
+		EventEventMsg,
+		EventReasoning,
 	}
 	if len(events) != len(want) {
 		t.Fatalf("event count = %d, want %d (events: %+v)", len(events), len(want), events)
@@ -196,6 +207,41 @@ func TestParseCodex_MapsCanonicalTypes(t *testing.T) {
 		if e.IdempotencyKey == "" {
 			t.Errorf("event[%d] missing idempotency_key", i)
 		}
+	}
+}
+
+func TestParseClaude_UsesPathSessionNotFamily(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"user","uuid":"u1","sessionId":"parent-family","isSidechain":true,"agentId":"explore-1","timestamp":"2026-05-30T12:00:00Z","message":{"role":"user","content":"hi"}}` + "\n"
+	events, _ := Parse(ToolClaude, "explore-1", []byte(chunk))
+	if len(events) != 1 {
+		t.Fatalf("want 1 event, got %d", len(events))
+	}
+	if events[0].ExternalSessionID != "explore-1" {
+		t.Errorf("ExternalSessionID = %s, want path-derived explore-1", events[0].ExternalSessionID)
+	}
+}
+
+func TestParseGrok_MapsUserAndTools(t *testing.T) {
+	t.Parallel()
+	chunk := strings.Join([]string{
+		`{"type":"user","content":"hello"}`,
+		`{"type":"assistant","content":"hi"}`,
+		`{"type":"tool_started","tool_name":"read_file"}`,
+		`{"type":"phase_changed","detail":"Inventory"}`,
+	}, "\n") + "\n"
+	events, errs := Parse(ToolGrok, "grok-sess", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %+v", errs)
+	}
+	if len(events) != 4 {
+		t.Fatalf("want 4 events, got %d", len(events))
+	}
+	if events[0].Type != EventUserMessage || events[0].Tool != ToolGrok {
+		t.Errorf("event0 = %s/%s", events[0].Tool, events[0].Type)
+	}
+	if events[2].Type != EventToolCall {
+		t.Errorf("tool_started mapped to %s", events[2].Type)
 	}
 }
 

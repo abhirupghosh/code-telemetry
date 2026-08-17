@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -106,6 +108,15 @@ type flushQueueConfig struct {
 	// 8+ GiB RAM while still leaving plenty of headroom for everything
 	// else the daemon does (cwd resolver state, conductor reader, etc.).
 	MaxBufferedBytes int
+
+	// MinFlushInterval spaces successful uploads so two hosts sharing
+	// one user token stay under Neura's 100 req/min write limiter.
+	// 800ms ≈ 75 req/min per host.
+	MinFlushInterval time.Duration
+
+	// HealthPath is where the queue writes a JSON snapshot after each
+	// flush (queue depth, last error, shipped counts). Empty disables.
+	HealthPath string
 }
 
 // flushQueue is a single global batch buffer fed by every shipRange
@@ -139,6 +150,13 @@ type flushQueue struct {
 	// drainDone is closed by Run when its loop exits, so Flush
 	// callers can wait for the drain to wind down on shutdown.
 	drainDone chan struct{}
+
+	// lastFlushOK is the last successful UploadEventBatch time.
+	// Used to pace catchup under Neura's 100 req/min write limiter.
+	lastFlushOK time.Time
+	shipped     uint64
+	flushFails  uint64
+	healthPath  string
 }
 
 const (
@@ -202,13 +220,14 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 		deviceID = func() string { return "" }
 	}
 	return &flushQueue{
-		cfg:       cfg,
-		sink:      sink,
-		store:     store,
-		deviceID:  deviceID,
-		log:       log,
-		trigger:   make(chan struct{}, 1),
-		drainDone: make(chan struct{}),
+		cfg:        cfg,
+		sink:       sink,
+		store:      store,
+		deviceID:   deviceID,
+		log:        log,
+		trigger:    make(chan struct{}, 1),
+		drainDone:  make(chan struct{}),
+		healthPath: cfg.HealthPath,
 	}
 }
 
@@ -438,6 +457,18 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		}
 	}
 
+	if wait := q.cfg.MinFlushInterval - time.Since(q.lastFlushOK); wait > 0 && !q.lastFlushOK.IsZero() {
+		select {
+		case <-ctx.Done():
+			q.mu.Lock()
+			q.buf = append(batch, q.buf...)
+			q.bytes += bytes
+			q.mu.Unlock()
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+
 	resp, err := q.sink.UploadEventBatch(ctx, q.deviceID(), uploads)
 	if err != nil {
 		// Push the batch back onto the front of the buffer so the
@@ -449,6 +480,8 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		q.buf = append(batch, q.buf...)
 		q.bytes += bytes
 		q.mu.Unlock()
+		q.flushFails++
+		q.writeHealth(false, err)
 		if q.log != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			q.log.Warn("flush queue ship failed; events stay buffered for retry",
 				"err", err, "batch_size", len(batch))
@@ -500,12 +533,51 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		})
 	}
 
+	q.lastFlushOK = now
+	q.shipped += uint64(len(batch))
+	q.writeHealth(true, nil)
 	if q.log != nil {
 		q.log.Info("event batch shipped",
 			"accepted", resp.Accepted, "deduped", resp.Deduped,
-			"batch_size", len(batch), "files", len(maxByFile))
+			"batch_size", len(batch), "files", len(maxByFile),
+			"buffered", q.buffered())
 	}
 	return nil
+}
+
+func (q *flushQueue) buffered() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.buf)
+}
+
+func (q *flushQueue) writeHealth(ok bool, err error) {
+	if q.healthPath == "" {
+		return
+	}
+	q.mu.Lock()
+	bufEvents := len(q.buf)
+	bufBytes := q.bytes
+	q.mu.Unlock()
+	status := "ok"
+	errStr := ""
+	if !ok {
+		status = "degraded"
+		if err != nil {
+			errStr = err.Error()
+		}
+	}
+	payload, _ := json.MarshalIndent(map[string]any{
+		"status":          status,
+		"buffered_events": bufEvents,
+		"buffered_bytes":  bufBytes,
+		"events_shipped":  q.shipped,
+		"flush_failures":  q.flushFails,
+		"last_flush_ok":   q.lastFlushOK.UTC().Format(time.RFC3339),
+		"last_error":      errStr,
+		"updated_at":      time.Now().UTC().Format(time.RFC3339),
+	}, "", "  ")
+	_ = os.WriteFile(q.healthPath, payload, 0o600)
 }
 
 // pendingCount returns how many envelopes are currently buffered.

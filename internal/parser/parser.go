@@ -59,6 +59,16 @@ const (
 	EventAgentQuestion        EventType = "agent_question"
 	EventHookEvent            EventType = "hook_event"
 	EventToolDenial           EventType = "tool_denial"
+	EventSessionMeta          EventType = "session_meta"
+	EventTurnContext          EventType = "turn_context"
+	EventTokenUsage           EventType = "token_usage"
+	EventReasoning            EventType = "reasoning"
+	EventAttachment           EventType = "attachment"
+	EventResponseItem         EventType = "response_item"
+	EventEventMsg             EventType = "event_msg"
+	EventRaw                  EventType = "raw_event"
+	EventWorkflowStarted      EventType = "workflow_started"
+	EventPhaseChanged         EventType = "phase_changed"
 )
 
 // Tool tags every Event with its source tool. Mirrors the
@@ -68,6 +78,7 @@ type Tool string
 const (
 	ToolClaude Tool = "claude"
 	ToolCodex  Tool = "codex"
+	ToolGrok   Tool = "grok"
 )
 
 // Event is the daemon-side struct flushed straight into
@@ -126,6 +137,8 @@ func Parse(tool Tool, sessionID string, chunk []byte) ([]Event, []ParseError) {
 		return parseClaude(sessionID, chunk)
 	case ToolCodex:
 		return parseCodex(sessionID, chunk)
+	case ToolGrok:
+		return parseGrok(sessionID, chunk)
 	default:
 		return nil, []ParseError{{Tool: tool, Reason: "unknown tool"}}
 	}
@@ -215,26 +228,20 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 			case "task_reminder":
 				et = EventPlanUpdate
 			default:
-				continue
+				et = EventAttachment
 			}
 		case "permission-mode":
-			// Permission-mode events lack a timestamp + uuid in the JSONL
-			// payload, so they can't be keyed for idempotency. Skip until
-			// upstream Claude Code starts emitting those fields. The state
-			// transition is recoverable from the next typed event's payload.
-			continue
+			et = EventPermissionModeChange
 		default:
-			continue
+			et = EventRaw
 		}
 
 		ts, err := parseClaudeTimestamp(env.Timestamp)
 		if err != nil {
-			errs = append(errs, ParseError{
-				Tool: ToolClaude, Source: sessionID,
-				Reason: "timestamp: " + err.Error(),
-				Line:   cloneTruncated(line, 256),
-			})
-			continue
+			// Keep the line anyway — missing timestamps are common on
+			// permission-mode / snapshots. Idempotency still holds via
+			// uuid/hash + unix-zero.
+			ts = time.Unix(0, 0).UTC()
 		}
 		// Use the per-event uuid as intrinsic_id when present; fall back
 		// to a hash of the line so we still get a stable key. A missing
@@ -243,9 +250,11 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 		if intrinsic == "" {
 			intrinsic = hashLine(line)
 		}
-		extSession := env.SessionID
+		// Atomic chat id is the path-derived session (main uuid or
+		// agentId). env.SessionID is the family — shared by sidechains.
+		extSession := sessionID
 		if extSession == "" {
-			extSession = sessionID
+			extSession = env.SessionID
 		}
 		events = append(events, Event{
 			ExternalSessionID: extSession,
@@ -353,21 +362,31 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 
 		var et EventType
 		switch env.Type {
+		case "session_meta":
+			et = EventSessionMeta
+		case "turn_context":
+			et = EventTurnContext
 		case "event_msg":
 			switch head.Type {
 			case "user_message":
 				et = EventUserMessage
 			case "agent_message":
 				et = EventAssistantMessage
+			case "token_count", "token_usage":
+				et = EventTokenUsage
+			case "sub_agent_activity":
+				et = EventSubagentSpawn
 			default:
-				continue
+				et = EventEventMsg
 			}
 		case "response_item":
 			switch head.Type {
-			case "function_call":
+			case "function_call", "custom_tool_call":
 				et = EventToolCall
-			case "function_call_output":
+			case "function_call_output", "custom_tool_call_output":
 				et = EventToolResult
+			case "reasoning":
+				et = EventReasoning
 			case "message":
 				switch head.Role {
 				case "user":
@@ -375,23 +394,18 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 				case "assistant":
 					et = EventAssistantMessage
 				default:
-					continue
+					et = EventResponseItem
 				}
 			default:
-				continue
+				et = EventResponseItem
 			}
 		default:
-			continue
+			et = EventRaw
 		}
 
 		ts, err := parseCodexTimestamp(env.Timestamp)
 		if err != nil {
-			errs = append(errs, ParseError{
-				Tool: ToolCodex, Source: sessionID,
-				Reason: "timestamp: " + err.Error(),
-				Line:   cloneTruncated(line, 256),
-			})
-			continue
+			ts = time.Unix(0, 0).UTC()
 		}
 		intrinsic := hashLine(line)
 		events = append(events, Event{
@@ -405,6 +419,83 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 	}
 	if err := scan.Err(); err != nil {
 		errs = append(errs, ParseError{Tool: ToolCodex, Source: sessionID, Reason: "scanner: " + err.Error()})
+	}
+	return events, errs
+}
+
+func parseGrok(sessionID string, chunk []byte) ([]Event, []ParseError) {
+	var (
+		events []Event
+		errs   []ParseError
+	)
+	scan := newLineScanner(chunk)
+	for scan.Scan() {
+		line := scan.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(line, &raw); err != nil {
+			errs = append(errs, ParseError{
+				Tool: ToolGrok, Source: sessionID,
+				Reason: "json: " + err.Error(),
+				Line:   cloneTruncated(line, 256),
+			})
+			continue
+		}
+		var topType string
+		_ = json.Unmarshal(raw["type"], &topType)
+		if topType == "" {
+			_ = json.Unmarshal(raw["event"], &topType)
+		}
+		et := EventRaw
+		switch topType {
+		case "user":
+			et = EventUserMessage
+		case "assistant":
+			et = EventAssistantMessage
+		case "system":
+			et = EventSystemMessage
+		case "tool_started", "tool_start":
+			et = EventToolCall
+		case "tool_completed", "tool_end":
+			et = EventToolResult
+		case "workflow":
+			et = EventWorkflowStarted
+		case "phase_changed", "phase_entered":
+			et = EventPhaseChanged
+		case "session_meta", "summary":
+			et = EventSessionMeta
+		}
+		ts := time.Unix(0, 0).UTC()
+		for _, key := range []string{"timestamp", "occurred_at", "at", "started_at"} {
+			if raw[key] == nil {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(raw[key], &s); err == nil && s != "" {
+				if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
+					ts = parsed
+					break
+				}
+				if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+					ts = parsed
+					break
+				}
+			}
+		}
+		intrinsic := hashLine(line)
+		events = append(events, Event{
+			ExternalSessionID: sessionID,
+			Tool:              ToolGrok,
+			Type:              et,
+			OccurredAt:        ts,
+			IdempotencyKey:    MakeIdempotencyKey(sessionID, et, ts, intrinsic),
+			Payload:           cloneBytes(line),
+		})
+	}
+	if err := scan.Err(); err != nil {
+		errs = append(errs, ParseError{Tool: ToolGrok, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
 	return events, errs
 }

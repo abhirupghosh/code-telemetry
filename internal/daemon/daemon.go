@@ -19,6 +19,7 @@ import (
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/parser"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
+	"github.com/abhirupghosh/code-telemetry/internal/spawnedges"
 	"github.com/abhirupghosh/code-telemetry/internal/sqltailer"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
 	"github.com/abhirupghosh/code-telemetry/internal/uploader"
@@ -45,6 +46,10 @@ type Daemon struct {
 	deviceID atomic.Pointer[string]
 
 	flushOnce sync.Once
+	// lastSpawnEdgeCount skips re-uploading the full sqlite edge set
+	// every SQL poll (those 3k events would burn the rate limiter).
+	lastSpawnEdgeCount int
+
 	// wg tracks background goroutines launched in Run (cwd resolver,
 	// conductor reader, device-register loop). Run waits on this — with
 	// a bounded deadline — on shutdown so the daemon doesn't return
@@ -101,10 +106,16 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		sources:  srcs,
 		srcByDir: byDir,
 	}
+	healthPath := ""
+	if cfg.StatePath != "" {
+		healthPath = filepath.Join(filepath.Dir(cfg.StatePath), "health.json")
+	}
 	d.queue = newFlushQueue(
 		flushQueueConfig{
-			FlushInterval: cfg.FlushInterval,
-			MaxBatchBytes: cfg.MaxBatchBytes,
+			FlushInterval:    cfg.FlushInterval,
+			MaxBatchBytes:    cfg.MaxBatchBytes,
+			MinFlushInterval: 800 * time.Millisecond,
+			HealthPath:       healthPath,
 		},
 		up,
 		store,
@@ -155,10 +166,14 @@ func buildSources(cfg *config.Config) []sources.Source {
 			codexFiles = append(codexFiles, extras.CodexSessionIndexPath)
 		}
 	}
-	return []sources.Source{
+	out := []sources.Source{
 		{Name: "claude", Root: cfg.ClaudeRoot, Files: claudeFiles},
 		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
 	}
+	if cfg.GrokRoot != "" {
+		out = append(out, sources.Source{Name: "grok", Root: cfg.GrokRoot})
+	}
+	return out
 }
 
 func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Client) (*conductor.Reader, error) {
@@ -592,6 +607,8 @@ func toolFromSourceName(name string) (parser.Tool, bool) {
 		return parser.ToolClaude, true
 	case "codex":
 		return parser.ToolCodex, true
+	case "grok":
+		return parser.ToolGrok, true
 	default:
 		return "", false
 	}
@@ -621,6 +638,7 @@ func (d *Daemon) openSQLTailers() []*sqltailer.Tailer {
 }
 
 func (d *Daemon) runSQLTailers(ctx context.Context, tailers []*sqltailer.Tailer) {
+	d.shipCodexSpawnEdges(ctx)
 	for _, t := range tailers {
 		n, err := t.Sync(ctx, d.store, d.up)
 		if err != nil {
@@ -638,6 +656,36 @@ func (d *Daemon) runSQLTailers(ctx context.Context, tailers []*sqltailer.Tailer)
 // doubles as a heartbeat (bumps telemetry_devices.last_seen_at) so we
 // don't need a separate ping. The result deviceID is stored atomically
 // for shipRange to pick up on the next batch.
+func (d *Daemon) shipCodexSpawnEdges(ctx context.Context) {
+	if d.cfg.CodexStateDBPath == "" {
+		return
+	}
+	edges, err := spawnedges.Load(ctx, d.cfg.CodexStateDBPath)
+	if err != nil {
+		d.log.Warn("codex spawn edges load failed", "err", err)
+		return
+	}
+	if len(edges) <= d.lastSpawnEdgeCount {
+		return
+	}
+	d.lastSpawnEdgeCount = len(edges)
+	events := spawnedges.Events(edges)
+	if len(events) == 0 {
+		return
+	}
+	path := d.cfg.CodexStateDBPath + "::thread_spawn_edges"
+	envs := make([]eventEnvelope, len(events))
+	for i, ev := range events {
+		envs[i] = eventEnvelope{
+			Event:     ev,
+			Source:    "codex",
+			Path:      path,
+			EndOffset: int64(i + 1),
+		}
+	}
+	d.queue.Push(envs)
+}
+
 func (d *Daemon) runDeviceRegister(ctx context.Context) {
 	host := d.cfg.Hostname
 	if host == "" {

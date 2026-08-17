@@ -30,6 +30,20 @@ func (s Source) SessionID(path string) string {
 			return strings.Join(parts[len(parts)-5:], "-")
 		}
 		return stem
+	case "grok":
+		// ~/.grok/sessions/<cwd-enc>/<session-id>/chat_history.jsonl
+		dir := filepath.Base(filepath.Dir(path))
+		if dir != "" && dir != "." {
+			return dir
+		}
+		return stem
+	case "claude":
+		// Sidechain files are agent-*.jsonl under {session}/subagents/.
+		// Use the file stem (agent id), not the parent sessionId.
+		if strings.HasPrefix(stem, "agent-") {
+			return strings.TrimPrefix(stem, "agent-")
+		}
+		return stem
 	default:
 		return stem
 	}

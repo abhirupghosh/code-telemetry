@@ -19,6 +19,7 @@ package uploader
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
@@ -100,15 +102,34 @@ type EventBatchResponse struct {
 	Deduped  int `json:"deduped"`
 }
 
+// Stats is a lock-free snapshot of upload health for the daemon health file.
+type Stats struct {
+	Requests      uint64
+	Status429     uint64
+	Failures      uint64
+	BytesOut      uint64
+	LastStatus    int
+	LastError     string
+	LastSuccessAt time.Time
+}
+
 type Client struct {
 	baseURL string
 	apiKey  string
 	hc      *http.Client
 	retry   RetryConfig
+
+	requests   atomic.Uint64
+	status429  atomic.Uint64
+	failures   atomic.Uint64
+	bytesOut   atomic.Uint64
+	lastStatus atomic.Int64
+	lastOKUnix atomic.Int64
+	lastErr    atomic.Value // string
 }
 
 func New(baseURL, apiKey string, timeout time.Duration) *Client {
-	return &Client{
+	c := &Client{
 		baseURL: baseURL,
 		apiKey:  apiKey,
 		hc:      &http.Client{Timeout: timeout},
@@ -117,6 +138,26 @@ func New(baseURL, apiKey string, timeout time.Duration) *Client {
 			BaseDelay:   defaultBaseDelay,
 			MaxDelay:    defaultMaxDelay,
 		},
+	}
+	c.lastErr.Store("")
+	return c
+}
+
+func (c *Client) Stats() Stats {
+	lastErr, _ := c.lastErr.Load().(string)
+	lastOK := c.lastOKUnix.Load()
+	var lastSuccess time.Time
+	if lastOK > 0 {
+		lastSuccess = time.Unix(lastOK, 0).UTC()
+	}
+	return Stats{
+		Requests:      c.requests.Load(),
+		Status429:     c.status429.Load(),
+		Failures:      c.failures.Load(),
+		BytesOut:      c.bytesOut.Load(),
+		LastStatus:    int(c.lastStatus.Load()),
+		LastError:     lastErr,
+		LastSuccessAt: lastSuccess,
 	}
 }
 
@@ -307,9 +348,22 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) e
 	if err != nil {
 		return fmt.Errorf("marshal %s body: %w", path, err)
 	}
+	var payload []byte
+	var gzipped bool
+	if len(buf) >= 1024 {
+		var zbuf bytes.Buffer
+		zw := gzip.NewWriter(&zbuf)
+		if _, err := zw.Write(buf); err == nil && zw.Close() == nil && zbuf.Len() < len(buf) {
+			payload = zbuf.Bytes()
+			gzipped = true
+		}
+	}
+	if payload == nil {
+		payload = buf
+	}
 
 	resp, err := c.doWithRetry(ctx, func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 		if err != nil {
 			return nil, stopRetry{err: err}
 		}
@@ -318,21 +372,47 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) e
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 		req.Header.Set("User-Agent", userAgent())
 		req.Header.Set("X-Telemetry-Client-Version", version.Version)
+		if gzipped {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
 		return c.hc.Do(req)
 	})
+	c.requests.Add(1)
+	c.bytesOut.Add(uint64(len(payload)))
 	if err != nil {
+		c.failures.Add(1)
+		c.lastErr.Store(err.Error())
+		if strings.Contains(err.Error(), "status 429") {
+			c.status429.Add(1)
+		}
 		return err
 	}
 	defer resp.Body.Close()
+	c.lastStatus.Store(int64(resp.StatusCode))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.status429.Add(1)
+	}
 	if resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("POST %s: %s: %s", path, resp.Status, bytes.TrimSpace(snippet))
+		err := fmt.Errorf("POST %s: %s: %s", path, resp.Status, bytes.TrimSpace(snippet))
+		c.failures.Add(1)
+		c.lastErr.Store(err.Error())
+		return err
 	}
+	c.lastOKUnix.Store(time.Now().Unix())
+	c.lastErr.Store("")
 	if dst == nil {
 		io.Copy(io.Discard, resp.Body)
 		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read %s response: %w", path, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("decode %s response: %w", path, err)
 	}
 	return nil
