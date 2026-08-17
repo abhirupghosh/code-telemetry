@@ -307,6 +307,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
+	// Historical files that the watcher never sees again (no new
+	// writes) used to be skipped forever if catchup's Push was
+	// dropped. catchup now waits for queue space; this sweep is the
+	// backstop if a wait is cancelled or a file appears later.
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		t := time.NewTicker(2 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				d.sweepUnsynced(ctx)
+			}
+		}
+	}()
+
 	flushTicker := time.NewTicker(5 * time.Second)
 	defer flushTicker.Stop()
 
@@ -384,7 +403,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			d.handlePath(ctx, path)
+			d.handlePath(ctx, path, false)
 		}
 	}
 }
@@ -410,12 +429,42 @@ func (d *Daemon) catchup(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			d.handlePath(ctx, p)
+			// Block until the queue accepts this file's events.
+			// A non-blocking Push + "retry on next watcher tick"
+			// loses historical files: catchup is a one-shot walk
+			// and idle transcripts never get another write.
+			d.handlePath(ctx, p, true)
 		}
 	}
 }
 
-func (d *Daemon) handlePath(ctx context.Context, path string) {
+func (d *Daemon) sweepUnsynced(ctx context.Context) {
+	for _, s := range d.sources {
+		if ctx.Err() != nil {
+			return
+		}
+		paths, err := s.Walk()
+		if err != nil {
+			continue
+		}
+		for _, p := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			info, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			prev, ok := d.store.Get(s.Name, p)
+			if ok && prev.SyncedOffset >= info.Size() {
+				continue
+			}
+			d.handlePath(ctx, p, true)
+		}
+	}
+}
+
+func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	src, ok := d.sourceFor(path)
 	if !ok {
 		return
@@ -468,7 +517,7 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 	// so handlePath no longer touches state directly — that's the only
 	// way the high-watermark contract (offset advances only after the
 	// server has the bytes) survives the producer/consumer split.
-	if err := d.shipRange(ctx, src, path, prev.SyncedOffset, size, inode); err != nil {
+	if err := d.shipRange(ctx, src, path, prev.SyncedOffset, size, inode, wait); err != nil {
 		d.log.Warn("ship failed", "path", path, "err", err)
 	}
 }
@@ -490,28 +539,78 @@ func (d *Daemon) handlePath(ctx context.Context, path string) {
 //
 // Parse errors are logged but do not abort the push: one bad line
 // shouldn't black-hole the rest of a transcript.
-func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64, inode uint64) error {
+// maxShipChunkBytes caps one parse+Push window. Catchup used to
+// ReadFull the remainder of a multi-GB transcript and Push it as one
+// atomic batch; that either OOM'd or overflowed MaxBufferedBytes and
+// was dropped forever (catchup is a one-shot walk).
+const maxShipChunkBytes int64 = 4 * 1024 * 1024
+
+func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64, inode uint64, wait bool) error {
+	pos := start
+	for pos < end {
+		next, accepted, err := d.shipWindow(ctx, src, path, pos, end, inode, wait)
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			// Non-blocking Push dropped this window. Stop so we
+			// don't skip ahead; SyncedOffset is still `pos`.
+			return nil
+		}
+		if next <= pos {
+			return nil
+		}
+		pos = next
+	}
+	return nil
+}
+
+func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string, start, fileEnd int64, inode uint64, wait bool) (next int64, accepted bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return start, false, err
 	}
 	defer f.Close()
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return err
+		return start, false, err
 	}
 
-	buf := make([]byte, end-start)
+	want := fileEnd - start
+	if want > maxShipChunkBytes {
+		want = maxShipChunkBytes
+	}
+	buf := make([]byte, want)
 	n, err := io.ReadFull(f, buf)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
+		return start, false, err
 	}
 	buf = buf[:n]
 
 	cut := bytes.LastIndexByte(buf, '\n')
 	if cut < 0 {
-		// No complete line in the window — leave the partial tail
-		// for the next watcher tick. SyncedOffset stays at `start`.
-		return nil
+		// No complete line in this chunk. If more of the file
+		// remains, grow once up to the scanner-sized 64 MiB cap so
+		// a single giant line still parses.
+		if start+int64(n) < fileEnd && want < 64*1024*1024 {
+			grow := fileEnd - start
+			if grow > 64*1024*1024 {
+				grow = 64 * 1024 * 1024
+			}
+			if _, err := f.Seek(start, io.SeekStart); err != nil {
+				return start, false, err
+			}
+			buf = make([]byte, grow)
+			n, err = io.ReadFull(f, buf)
+			if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return start, false, err
+			}
+			buf = buf[:n]
+			cut = bytes.LastIndexByte(buf, '\n')
+		}
+		if cut < 0 {
+			// Partial tail — leave SyncedOffset at `start`.
+			return start, true, nil
+		}
 	}
 	buf = buf[:cut+1]
 
@@ -529,7 +628,7 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 		// Non-transcript source (e.g. codex-sqlite); shipRange isn't
 		// the right path. Caller shouldn't have routed here, but
 		// guard rather than fan out a bogus tool to the server.
-		return nil
+		return start, true, nil
 	}
 	sessionID := src.SessionID(path)
 	events, perr := parser.Parse(tool, sessionID, buf)
@@ -546,43 +645,29 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 		// state.Put here — leaving the on-disk SyncedOffset where it
 		// was means the next watcher tick re-reads the same window
 		// and the scanner deterministically errors at the same line.
-		// Other files keep flowing because the queue is global; only
-		// this one file is stuck until somebody bumps the scanner cap
-		// or trims the line. Drop any pre-error envelopes too: the
-		// next re-parse will re-emit them and the idempotency_key
-		// dedups the replay. Stuck is better than silent data loss.
 		d.log.Warn("scanner error in window; not pushing envelopes, file offset unchanged",
-			"path", path, "start", start, "end", end)
-		return nil
+			"path", path, "start", start, "end", fileEnd)
+		return start, true, nil
 	}
+	endOffset := start + int64(len(buf))
 	if len(events) == 0 {
 		// No parseable events in the window. Still advance the
 		// file's checkpoint so the watcher doesn't re-parse the
-		// same bytes on every tick — write a synthetic state.Put
-		// directly here since the queue only fires on real ship
-		// success and we'd otherwise re-read the same noise
-		// forever.
+		// same bytes on every tick.
 		d.store.Put(state.FileState{
 			Source:       src.Name,
 			Path:         path,
 			Inode:        inode,
-			SyncedOffset: start + int64(len(buf)),
-			Size:         end,
+			SyncedOffset: endOffset,
+			Size:         fileEnd,
 			LastSyncedAt: time.Now().UTC(),
 		})
-		return nil
+		return endOffset, true, nil
 	}
 
-	// Each envelope's EndOffset is "this event's source line plus
-	// every preceding line in the parsed window." We don't know the
-	// per-line offset cheaply (parser.Parse swallows that), so all
-	// events in this Push share the same EndOffset — the end of the
-	// last newline-terminated line in the window. That's correct
-	// for the high-watermark contract: if the whole batch ships,
-	// the file's SyncedOffset jumps past every byte we just parsed.
-	// If the batch fails to ship, no offset moves and the next tick
-	// re-parses the entire window.
-	endOffset := start + int64(len(buf))
+	// Each envelope's EndOffset is the end of this chunk's last
+	// complete line. Chunks have increasing EndOffsets, so a later
+	// successful ship cannot hide an earlier dropped chunk.
 	envs := make([]eventEnvelope, len(events))
 	for i, ev := range events {
 		envs[i] = eventEnvelope{
@@ -590,12 +675,20 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 			Source:    src.Name,
 			Path:      path,
 			Inode:     inode,
-			FileSize:  end,
+			FileSize:  fileEnd,
 			EndOffset: endOffset,
 		}
 	}
-	d.queue.Push(envs)
-	return nil
+	if wait {
+		if err := d.queue.PushWait(ctx, envs); err != nil {
+			return start, false, err
+		}
+		return endOffset, true, nil
+	}
+	if !d.queue.tryPush(envs) {
+		return start, false, nil
+	}
+	return endOffset, true, nil
 }
 
 // toolFromSourceName maps the daemon's source name to the parser's Tool
