@@ -220,3 +220,32 @@ func TestStartEmitsForFileInExistingDir(t *testing.T) {
 		t.Fatalf("timed out waiting for event on %q", jsonl)
 	}
 }
+
+// TestCloseDoesNotRacePendingDebounce: Close() used to close w.out while
+// AfterFunc still sent to it (macOS -race: close vs send).
+func TestCloseDoesNotRacePendingDebounce(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w, err := New(log, []string{root}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if err := w.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	jsonl := filepath.Join(root, "session.jsonl")
+	if err := os.WriteFile(jsonl, []byte("{\"k\":1}\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// Close while the 250ms debounce is still pending.
+	time.Sleep(50 * time.Millisecond)
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+}

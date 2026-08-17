@@ -20,8 +20,10 @@ type Watcher struct {
 	log     *slog.Logger
 	fileSet map[string]struct{}
 
-	mu      sync.Mutex
-	pending map[string]*time.Timer
+	mu        sync.Mutex
+	pending   map[string]*time.Timer
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func New(log *slog.Logger, roots, files []string) (*Watcher, error) {
@@ -41,12 +43,24 @@ func New(log *slog.Logger, roots, files []string) (*Watcher, error) {
 		out:     make(chan string, 1024),
 		log:     log,
 		pending: map[string]*time.Timer{},
+		closed:  make(chan struct{}),
 	}, nil
 }
 
 func (w *Watcher) Events() <-chan string { return w.out }
 
-func (w *Watcher) Close() error { return w.fsw.Close() }
+func (w *Watcher) Close() error {
+	w.closeOnce.Do(func() {
+		close(w.closed)
+		w.mu.Lock()
+		for _, t := range w.pending {
+			t.Stop()
+		}
+		w.pending = map[string]*time.Timer{}
+		w.mu.Unlock()
+	})
+	return w.fsw.Close()
+}
 
 // Start performs the initial recursive watch registration and begins
 // dispatching debounced events. It is non-blocking.
@@ -95,7 +109,7 @@ func (w *Watcher) loop() {
 		select {
 		case ev, ok := <-w.fsw.Events:
 			if !ok {
-				close(w.out)
+				// Do not close w.out: debounce timers may still send.
 				return
 			}
 			w.handle(ev)
@@ -104,6 +118,8 @@ func (w *Watcher) loop() {
 				return
 			}
 			w.log.Warn("fsnotify error", "err", err)
+		case <-w.closed:
+			return
 		}
 	}
 }
@@ -143,6 +159,11 @@ func (w *Watcher) underRoot(path string) bool {
 func (w *Watcher) debounce(path string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	select {
+	case <-w.closed:
+		return
+	default:
+	}
 	if t, ok := w.pending[path]; ok {
 		t.Stop()
 	}
@@ -150,6 +171,9 @@ func (w *Watcher) debounce(path string) {
 		w.mu.Lock()
 		delete(w.pending, path)
 		w.mu.Unlock()
-		w.out <- path
+		select {
+		case w.out <- path:
+		case <-w.closed:
+		}
 	})
 }

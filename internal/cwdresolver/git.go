@@ -82,6 +82,8 @@ func (realGit) run(ctx context.Context, timeout time.Duration, dir string, args 
 // path prefixes. We compare against both the input and the
 // symlink-evaluated form so /tmp/foo on macOS (which resolves to
 // /private/tmp/foo) is caught regardless of which form the caller passed.
+// Prefixes are resolved too: a deny entry of /var/folders/... must still
+// match /private/var/folders/... after EvalSymlinks.
 func isUnsafePathPrefix(dir string) bool {
 	candidates := []string{filepath.Clean(dir)}
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
@@ -89,12 +91,25 @@ func isUnsafePathPrefix(dir string) bool {
 	}
 	for _, c := range candidates {
 		for _, p := range unsafePathPrefixes {
-			if c == p || strings.HasPrefix(c, p+string(filepath.Separator)) {
-				return true
+			for _, pref := range pathPrefixForms(p) {
+				if c == pref || strings.HasPrefix(c, pref+string(filepath.Separator)) {
+					return true
+				}
 			}
 		}
 	}
 	return false
+}
+
+func pathPrefixForms(p string) []string {
+	forms := []string{filepath.Clean(p)}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		resolved = filepath.Clean(resolved)
+		if resolved != forms[0] {
+			forms = append(forms, resolved)
+		}
+	}
+	return forms
 }
 
 // safeToProbe is the path-safety guard. It runs BEFORE any git exec and
