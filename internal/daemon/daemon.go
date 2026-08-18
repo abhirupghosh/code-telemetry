@@ -457,7 +457,8 @@ func (d *Daemon) sweepUnsynced(ctx context.Context) {
 			}
 			prev, ok := d.store.Get(s.Name, p)
 			if ok && prev.SyncedOffset >= info.Size() &&
-				(!sources.IsSnapshot(p) || prev.MtimeUnix == info.ModTime().UnixNano()) {
+				(!sources.IsSnapshot(p) ||
+					(prev.MtimeUnix != 0 && prev.MtimeUnix == info.ModTime().UnixNano())) {
 				continue
 			}
 			d.handlePath(ctx, p, true)
@@ -513,10 +514,12 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	// in place. A same-size rewrite must still re-ship so existing
 	// sessions pick up updated remotes / workflow status. Append-only
 	// JSONL is unchanged: offset >= size means nothing new.
-	if sources.IsSnapshot(path) && prev.MtimeUnix != 0 && prev.MtimeUnix != mtime {
+	if sources.IsSnapshot(path) && prev.MtimeUnix != mtime {
+		// mtime==0 is pre-upgrade state: force one reship so we stamp
+		// mtime. A same-size rewrite with a new mtime also resets.
 		prev.SyncedOffset = 0
 	}
-	if prev.SyncedOffset >= size && (!sources.IsSnapshot(path) || prev.MtimeUnix == mtime) {
+	if prev.SyncedOffset >= size && (!sources.IsSnapshot(path) || (prev.MtimeUnix != 0 && prev.MtimeUnix == mtime)) {
 		return
 	}
 

@@ -547,7 +547,8 @@ func classifyGrokLine(raw map[string]json.RawMessage) EventType {
 	if raw["git_remotes"] != nil || raw["parent_session_id"] != nil || raw["session_kind"] != nil {
 		return EventSessionMeta
 	}
-	if raw["info"] != nil && (raw["git_root_dir"] != nil || raw["agent_name"] != nil) {
+	if len(raw["info"]) > 0 && raw["info"][0] == '{' &&
+		(raw["git_root_dir"] != nil || raw["agent_name"] != nil || raw["session_kind"] != nil) {
 		return EventSessionMeta
 	}
 	if raw["runId"] != nil || raw["workflowProgress"] != nil {

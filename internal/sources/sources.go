@@ -48,6 +48,7 @@ var skipFileNames = map[string]struct{}{
 	"rewind_points.jsonl":  {},
 	"prompt_context.json":  {},
 	"prompt_history.jsonl": {},
+	"updates.jsonl":        {},
 	"system_prompt.txt":    {},
 	"plan.md":              {},
 	"plan.json":            {},
@@ -86,6 +87,11 @@ func (s Source) SessionID(path string) string {
 		}
 		return stem
 	case "grok":
+		// hunk_records/ as a directory would otherwise collapse every
+		// session to external_id "hunk_records".
+		if parent == "hunk_records" || parent == "subagents" || parent == "workflows" {
+			return filepath.Base(filepath.Dir(filepath.Dir(path)))
+		}
 		if parent != "" && parent != "." {
 			return parent
 		}
