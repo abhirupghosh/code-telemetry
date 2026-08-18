@@ -26,31 +26,31 @@ type Source struct {
 // blobs (Claude tool-results/*.txt, Grok terminal recordings, compaction
 // checkpoints). Skipping them is the main source-footprint control.
 var skipDirNames = map[string]struct{}{
-	"tool-results":            {},
-	"terminal":                {},
-	"compaction":              {},
-	"compaction_checkpoints":  {},
-	"compaction_requests":     {},
-	"recap_requests":          {},
-	"file-history":            {},
-	"backups":                 {},
-	"cache":                   {},
-	"downloads":               {},
-	"plugins":                 {},
-	"bundled":                 {},
-	"node_modules":            {},
-	".git":                    {},
+	"tool-results":           {},
+	"terminal":               {},
+	"compaction":             {},
+	"compaction_checkpoints": {},
+	"compaction_requests":    {},
+	"recap_requests":         {},
+	"file-history":           {},
+	"backups":                {},
+	"cache":                  {},
+	"downloads":              {},
+	"plugins":                {},
+	"bundled":                {},
+	"node_modules":           {},
+	".git":                   {},
 }
 
 // skipFileNames are JSONL/JSON that look like transcripts but are
 // checkpoints or prompts, not chat/graph evidence.
 var skipFileNames = map[string]struct{}{
-	"rewind_points.jsonl": {},
-	"prompt_context.json": {},
+	"rewind_points.jsonl":  {},
+	"prompt_context.json":  {},
 	"prompt_history.jsonl": {},
-	"system_prompt.txt":   {},
-	"plan.md":             {},
-	"plan.json":           {},
+	"system_prompt.txt":    {},
+	"plan.md":              {},
+	"plan.json":            {},
 }
 
 // snapshotFileNames rewrite in place (not append-only). The daemon
