@@ -59,6 +59,10 @@ type eventEnvelope struct {
 	// watcher uses size as a coarse "anything new?" signal.
 	FileSize int64
 
+	// MtimeUnix is the file mtime at parse time (nanoseconds). Snapshot
+	// sidecars use this to detect in-place rewrites of the same size.
+	MtimeUnix int64
+
 	// EndOffset is the byte position in Path AFTER the source line
 	// this event was parsed from. The queue picks the max EndOffset
 	// per (Source, Path) seen in a successfully-shipped batch and
@@ -546,6 +550,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		inode     uint64
 		fileSize  int64
 		endOffset int64
+		mtime     int64
 	}
 	maxByFile := map[string]checkpoint{}
 	for _, env := range batch {
@@ -558,6 +563,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 				inode:     env.Inode,
 				fileSize:  env.FileSize,
 				endOffset: env.EndOffset,
+				mtime:     env.MtimeUnix,
 			}
 		}
 	}
@@ -567,7 +573,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		// already wrote a higher offset (possible if Push order and
 		// flush order diverge under contention) leave it alone.
 		prev, _ := q.store.Get(c.source, c.path)
-		if prev.SyncedOffset >= c.endOffset {
+		if prev.SyncedOffset >= c.endOffset && prev.MtimeUnix == c.mtime {
 			continue
 		}
 		q.store.Put(state.FileState{
@@ -576,6 +582,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 			Inode:        c.inode,
 			SyncedOffset: c.endOffset,
 			Size:         c.fileSize,
+			MtimeUnix:    c.mtime,
 			LastSyncedAt: now,
 		})
 	}

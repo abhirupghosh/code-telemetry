@@ -456,7 +456,8 @@ func (d *Daemon) sweepUnsynced(ctx context.Context) {
 				continue
 			}
 			prev, ok := d.store.Get(s.Name, p)
-			if ok && prev.SyncedOffset >= info.Size() {
+			if ok && prev.SyncedOffset >= info.Size() &&
+				(!sources.IsSnapshot(p) || prev.MtimeUnix == info.ModTime().UnixNano()) {
 				continue
 			}
 			d.handlePath(ctx, p, true)
@@ -476,6 +477,7 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	}
 	inode := inodeOfFn(info)
 	size := info.Size()
+	mtime := info.ModTime().UnixNano()
 
 	prev, _ := d.store.Get(src.Name, path)
 	// Non-POSIX filesystems (overlayfs in some container setups, certain
@@ -507,7 +509,14 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 			"path", path, "prev_offset", prev.SyncedOffset, "new_size", size)
 		prev.SyncedOffset = 0
 	}
-	if prev.SyncedOffset >= size {
+	// Snapshot sidecars (summary.json, wf_*.json, meta.json) rewrite
+	// in place. A same-size rewrite must still re-ship so existing
+	// sessions pick up updated remotes / workflow status. Append-only
+	// JSONL is unchanged: offset >= size means nothing new.
+	if sources.IsSnapshot(path) && prev.MtimeUnix != 0 && prev.MtimeUnix != mtime {
+		prev.SyncedOffset = 0
+	}
+	if prev.SyncedOffset >= size && (!sources.IsSnapshot(path) || prev.MtimeUnix == mtime) {
 		return
 	}
 
@@ -517,7 +526,7 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	// so handlePath no longer touches state directly — that's the only
 	// way the high-watermark contract (offset advances only after the
 	// server has the bytes) survives the producer/consumer split.
-	if err := d.shipRange(ctx, src, path, prev.SyncedOffset, size, inode, wait); err != nil {
+	if err := d.shipRange(ctx, src, path, prev.SyncedOffset, size, inode, mtime, wait); err != nil {
 		d.log.Warn("ship failed", "path", path, "err", err)
 	}
 }
@@ -545,10 +554,10 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 // was dropped forever (catchup is a one-shot walk).
 const maxShipChunkBytes int64 = 4 * 1024 * 1024
 
-func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64, inode uint64, wait bool) error {
+func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string, start, end int64, inode uint64, mtime int64, wait bool) error {
 	pos := start
 	for pos < end {
-		next, accepted, err := d.shipWindow(ctx, src, path, pos, end, inode, wait)
+		next, accepted, err := d.shipWindow(ctx, src, path, pos, end, inode, mtime, wait)
 		if err != nil {
 			return err
 		}
@@ -565,7 +574,7 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 	return nil
 }
 
-func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string, start, fileEnd int64, inode uint64, wait bool) (next int64, accepted bool, err error) {
+func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string, start, fileEnd int64, inode uint64, mtime int64, wait bool) (next int64, accepted bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return start, false, err
@@ -660,6 +669,7 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 			Inode:        inode,
 			SyncedOffset: endOffset,
 			Size:         fileEnd,
+			MtimeUnix:    mtime,
 			LastSyncedAt: time.Now().UTC(),
 		})
 		return endOffset, true, nil
@@ -676,6 +686,7 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 			Path:      path,
 			Inode:     inode,
 			FileSize:  fileEnd,
+			MtimeUnix: mtime,
 			EndOffset: endOffset,
 		}
 	}
