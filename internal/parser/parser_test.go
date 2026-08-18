@@ -245,6 +245,70 @@ func TestParseGrok_MapsUserAndTools(t *testing.T) {
 	}
 }
 
+func TestParseGrok_SidecarsAndHunks(t *testing.T) {
+	t.Parallel()
+	summary := `{"info":{"id":"019ff7c0-96be-71a1-bb28-25805976afc0"},"git_remotes":["https://github.com/abhirupghosh/neura.git"],"session_kind":"subagent"}`
+	hunk := `{"hunkId":"h1","filePath":"/repo/src/foo.ts","eventType":"added","sessionId":"s","agentId":"a"}`
+	childMeta := `{"parent_session_id":"parent","child_session_id":"child","subagent_type":"explore"}`
+	toolResult := `{"type":"tool_result","tool_call_id":"c1","content":"ok"}`
+	chunk := strings.Join([]string{summary, hunk, childMeta, toolResult}, "\n") + "\n"
+	events, errs := Parse(ToolGrok, "child", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("errs: %+v", errs)
+	}
+	if len(events) != 4 {
+		t.Fatalf("got %d events", len(events))
+	}
+	if events[0].Type != EventSessionMeta {
+		t.Errorf("summary → %s", events[0].Type)
+	}
+	if events[1].Type != EventPatchApply {
+		t.Errorf("hunk → %s", events[1].Type)
+	}
+	if events[2].Type != EventSessionMeta {
+		t.Errorf("child meta → %s", events[2].Type)
+	}
+	if events[3].Type != EventToolResult {
+		t.Errorf("tool_result → %s", events[3].Type)
+	}
+}
+
+func TestParseClaude_SidecarMetaAndWorkflow(t *testing.T) {
+	t.Parallel()
+	meta := `{"agentType":"general-purpose","parentAgentId":"agreptile-frontend","spawnDepth":1,"description":"review"}`
+	wf := `{"runId":"wf_83151ccc-357","workflowName":"p3","status":"completed","workflowProgress":[]}`
+	events, errs := Parse(ToolClaude, "agreptile-frontend", []byte(meta+"\n"+wf+"\n"))
+	if len(errs) != 0 {
+		t.Fatalf("errs: %+v", errs)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d", len(events))
+	}
+	if events[0].Type != EventSessionMeta {
+		t.Errorf("meta → %s", events[0].Type)
+	}
+	if events[1].Type != EventWorkflowStarted {
+		t.Errorf("wf → %s", events[1].Type)
+	}
+}
+
+func TestParseCodex_PatchApplyEnd(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"event_msg","timestamp":"2026-07-16T08:54:28Z","payload":{"type":"patch_apply_end","changes":{"/tmp/a.ts":{"type":"add"}}}}` + "\n"
+	events, _ := Parse(ToolCodex, "c", []byte(chunk))
+	if len(events) != 1 || events[0].Type != EventPatchApply {
+		t.Fatalf("got %+v", events)
+	}
+}
+
+func TestParse_SingleJSONObjectNoNewline(t *testing.T) {
+	t.Parallel()
+	events, errs := Parse(ToolGrok, "s", []byte(`{"info":{"id":"s"},"git_remotes":["https://github.com/o/r.git"]}`))
+	if len(errs) != 0 || len(events) != 1 || events[0].Type != EventSessionMeta {
+		t.Fatalf("events=%+v errs=%+v", events, errs)
+	}
+}
+
 func TestParseCodex_BadJSONIsLoggedNotFatal(t *testing.T) {
 	t.Parallel()
 	chunk := strings.Join([]string{

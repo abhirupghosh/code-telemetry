@@ -14,6 +14,7 @@ type FileState struct {
 	Inode        uint64    `json:"inode"`
 	SyncedOffset int64     `json:"synced_offset"`
 	Size         int64     `json:"size"`
+	MtimeUnix    int64     `json:"mtime_unix,omitempty"`
 	LastSyncedAt time.Time `json:"last_synced_at"`
 }
 

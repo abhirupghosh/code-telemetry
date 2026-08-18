@@ -69,6 +69,7 @@ const (
 	EventRaw                  EventType = "raw_event"
 	EventWorkflowStarted      EventType = "workflow_started"
 	EventPhaseChanged         EventType = "phase_changed"
+	EventPatchApply           EventType = "patch_apply"
 )
 
 // Tool tags every Event with its source tool. Mirrors the
@@ -132,6 +133,7 @@ func (e ParseError) Error() string {
 // returned alongside any successfully-parsed events so the caller can
 // log them without losing the good rows.
 func Parse(tool Tool, sessionID string, chunk []byte) ([]Event, []ParseError) {
+	chunk = normalizeChunk(chunk)
 	switch tool {
 	case ToolClaude:
 		return parseClaude(sessionID, chunk)
@@ -142,6 +144,22 @@ func Parse(tool Tool, sessionID string, chunk []byte) ([]Event, []ParseError) {
 	default:
 		return nil, []ParseError{{Tool: tool, Reason: "unknown tool"}}
 	}
+}
+
+// normalizeChunk turns a single JSON object (sidecar snapshot, no
+// trailing newline) into one JSONL line so the line scanner can
+// reuse the same path as transcripts.
+func normalizeChunk(chunk []byte) []byte {
+	trim := bytes.TrimSpace(chunk)
+	if len(trim) == 0 || bytes.Contains(trim, []byte{'\n'}) {
+		return chunk
+	}
+	if json.Valid(trim) {
+		out := make([]byte, 0, len(trim)+1)
+		out = append(out, trim...)
+		return append(out, '\n')
+	}
+	return chunk
 }
 
 // ------------------------------------------------------------------
@@ -233,7 +251,7 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 		case "permission-mode":
 			et = EventPermissionModeChange
 		default:
-			et = EventRaw
+			et = classifyClaudeSidecar(line)
 		}
 
 		ts, err := parseClaudeTimestamp(env.Timestamp)
@@ -269,6 +287,23 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 		errs = append(errs, ParseError{Tool: ToolClaude, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
 	return events, errs
+}
+
+func classifyClaudeSidecar(line []byte) EventType {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(line, &raw) != nil {
+		return EventRaw
+	}
+	if raw["agentType"] != nil || raw["parentAgentId"] != nil || raw["spawnDepth"] != nil {
+		return EventSessionMeta
+	}
+	if raw["runId"] != nil || raw["workflowProgress"] != nil {
+		return EventWorkflowStarted
+	}
+	if raw["hunkId"] != nil && raw["filePath"] != nil {
+		return EventPatchApply
+	}
+	return EventRaw
 }
 
 // parseClaudeTimestamp accepts every Claude Code timestamp shape we've
@@ -376,6 +411,8 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 				et = EventTokenUsage
 			case "sub_agent_activity":
 				et = EventSubagentSpawn
+			case "patch_apply_end":
+				et = EventPatchApply
 			default:
 				et = EventEventMsg
 			}
@@ -443,30 +480,7 @@ func parseGrok(sessionID string, chunk []byte) ([]Event, []ParseError) {
 			})
 			continue
 		}
-		var topType string
-		_ = json.Unmarshal(raw["type"], &topType)
-		if topType == "" {
-			_ = json.Unmarshal(raw["event"], &topType)
-		}
-		et := EventRaw
-		switch topType {
-		case "user":
-			et = EventUserMessage
-		case "assistant":
-			et = EventAssistantMessage
-		case "system":
-			et = EventSystemMessage
-		case "tool_started", "tool_start":
-			et = EventToolCall
-		case "tool_completed", "tool_end":
-			et = EventToolResult
-		case "workflow":
-			et = EventWorkflowStarted
-		case "phase_changed", "phase_entered":
-			et = EventPhaseChanged
-		case "session_meta", "summary":
-			et = EventSessionMeta
-		}
+		et := classifyGrokLine(raw)
 		ts := time.Unix(0, 0).UTC()
 		for _, key := range []string{"timestamp", "occurred_at", "at", "started_at"} {
 			if raw[key] == nil {
@@ -498,6 +512,61 @@ func parseGrok(sessionID string, chunk []byte) ([]Event, []ParseError) {
 		errs = append(errs, ParseError{Tool: ToolGrok, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
 	return events, errs
+}
+
+func classifyGrokLine(raw map[string]json.RawMessage) EventType {
+	var topType string
+	_ = json.Unmarshal(raw["type"], &topType)
+	if topType == "" {
+		_ = json.Unmarshal(raw["event"], &topType)
+	}
+	switch topType {
+	case "user":
+		return EventUserMessage
+	case "assistant":
+		return EventAssistantMessage
+	case "system":
+		return EventSystemMessage
+	case "tool_started", "tool_start", "tool_call":
+		return EventToolCall
+	case "tool_completed", "tool_end", "tool_result":
+		return EventToolResult
+	case "workflow":
+		return EventWorkflowStarted
+	case "phase_changed", "phase_entered":
+		return EventPhaseChanged
+	case "session_meta", "summary":
+		return EventSessionMeta
+	}
+
+	if raw["hunkId"] != nil && raw["filePath"] != nil {
+		return EventPatchApply
+	}
+	// Sidecar snapshots only — do not treat every JSON object with an
+	// "info" bag (usage, token_count, etc.) as session_meta.
+	if raw["git_remotes"] != nil || raw["parent_session_id"] != nil || raw["session_kind"] != nil {
+		return EventSessionMeta
+	}
+	if len(raw["info"]) > 0 && raw["info"][0] == '{' &&
+		(raw["git_root_dir"] != nil || raw["agent_name"] != nil || raw["session_kind"] != nil) {
+		return EventSessionMeta
+	}
+	if raw["runId"] != nil || raw["workflowProgress"] != nil {
+		return EventWorkflowStarted
+	}
+	if raw["state"] != nil {
+		var state map[string]json.RawMessage
+		if json.Unmarshal(raw["state"], &state) == nil && state["run_id"] != nil {
+			return EventWorkflowStarted
+		}
+	}
+
+	var method string
+	_ = json.Unmarshal(raw["method"], &method)
+	if method == "session/update" || strings.HasSuffix(method, "/session/update") {
+		return EventRaw
+	}
+	return EventRaw
 }
 
 func parseCodexTimestamp(s string) (time.Time, error) {

@@ -706,3 +706,55 @@ func TestFlushQueue_FlushHonorsDeadlineUnderSustainedFailure(t *testing.T) {
 		t.Fatalf("expected envelope retained on failure, pending=%d", got)
 	}
 }
+
+// TestFlushQueue_PushWaitBlocksUntilSpace: catchup must not skip a
+// file when the buffer is full. PushWait retries until drain frees
+// room, then the second batch lands.
+func TestFlushQueue_PushWaitBlocksUntilSpace(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q := newTestQueue(t, flushQueueConfig{
+		FlushInterval:     time.Hour,
+		MaxBufferedEvents: 2,
+		MaxBufferedBytes:  1 << 30,
+		PushWaitPoll:      5 * time.Millisecond,
+	}, sink, store)
+
+	first := []eventEnvelope{
+		makeEnvelope("claude", "/a", 1, 100, 50, "s", "a1"),
+		makeEnvelope("claude", "/a", 1, 100, 50, "s", "a2"),
+	}
+	if !q.tryPush(first) {
+		t.Fatal("first Push should fit")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- q.PushWait(ctx, []eventEnvelope{
+			makeEnvelope("claude", "/b", 2, 100, 80, "s", "b1"),
+		})
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("PushWait returned before drain: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	if err := q.drainOnce(context.Background()); err != nil {
+		t.Fatalf("drainOnce: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("PushWait: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PushWait did not return after drain freed space")
+	}
+	if got := q.pendingCount(); got != 1 {
+		t.Fatalf("pending=%d want 1 (second file now buffered)", got)
+	}
+}

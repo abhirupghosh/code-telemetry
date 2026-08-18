@@ -59,6 +59,10 @@ type eventEnvelope struct {
 	// watcher uses size as a coarse "anything new?" signal.
 	FileSize int64
 
+	// MtimeUnix is the file mtime at parse time (nanoseconds). Snapshot
+	// sidecars use this to detect in-place rewrites of the same size.
+	MtimeUnix int64
+
 	// EndOffset is the byte position in Path AFTER the source line
 	// this event was parsed from. The queue picks the max EndOffset
 	// per (Source, Path) seen in a successfully-shipped batch and
@@ -117,6 +121,10 @@ type flushQueueConfig struct {
 	// HealthPath is where the queue writes a JSON snapshot after each
 	// flush (queue depth, last error, shipped counts). Empty disables.
 	HealthPath string
+
+	// PushWaitPoll is how long PushWait sleeps between retries when
+	// the buffer is full. Defaults to 100ms. Tests set this lower.
+	PushWaitPoll time.Duration
 }
 
 // flushQueue is a single global batch buffer fed by every shipRange
@@ -216,6 +224,9 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 	if cfg.MaxBufferedBytes <= 0 {
 		cfg.MaxBufferedBytes = queueDefaultMaxBufferedBytes
 	}
+	if cfg.PushWaitPoll <= 0 {
+		cfg.PushWaitPoll = 100 * time.Millisecond
+	}
 	if deviceID == nil {
 		deviceID = func() string { return "" }
 	}
@@ -264,8 +275,47 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 // ticker tick will pick them up. Returns immediately — never blocks
 // on the upload.
 func (q *flushQueue) Push(envs []eventEnvelope) {
+	_ = q.tryPush(envs)
+}
+
+// errPushExceedsBuffer means one Push is larger than the entire buffer
+// cap, so waiting cannot help. The caller must split the window.
+var errPushExceedsBuffer = errors.New("flush queue: batch larger than buffer cap")
+
+// PushWait retries tryPush until the batch is accepted or ctx is done.
+// Catchup uses this: a one-shot walk has no "next watcher tick" to
+// re-parse files that were atomically dropped when the buffer was full.
+func (q *flushQueue) PushWait(ctx context.Context, envs []eventEnvelope) error {
 	if len(envs) == 0 {
-		return
+		return nil
+	}
+	totalBytes := 0
+	for i := range envs {
+		if envs[i].payloadBytes == 0 {
+			envs[i].payloadBytes = len(envs[i].Event.Payload) + envelopeOverhead
+		}
+		totalBytes += envs[i].payloadBytes
+	}
+	if len(envs) > q.cfg.MaxBufferedEvents || totalBytes > q.cfg.MaxBufferedBytes {
+		return errPushExceedsBuffer
+	}
+	for {
+		if q.tryPush(envs) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(q.cfg.PushWaitPoll):
+		}
+	}
+}
+
+// tryPush is the atomic all-or-nothing append. Returns false when the
+// incoming slice does not fit and was left out of the buffer.
+func (q *flushQueue) tryPush(envs []eventEnvelope) bool {
+	if len(envs) == 0 {
+		return true
 	}
 
 	// Compute the batch's bytes up-front so the cap decision is made
@@ -321,6 +371,7 @@ func (q *flushQueue) Push(envs []eventEnvelope) {
 	if shouldFlush {
 		q.signalFlush()
 	}
+	return dropped == 0
 }
 
 // signalFlush is a non-blocking send on the trigger channel. The
@@ -499,6 +550,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		inode     uint64
 		fileSize  int64
 		endOffset int64
+		mtime     int64
 	}
 	maxByFile := map[string]checkpoint{}
 	for _, env := range batch {
@@ -511,6 +563,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 				inode:     env.Inode,
 				fileSize:  env.FileSize,
 				endOffset: env.EndOffset,
+				mtime:     env.MtimeUnix,
 			}
 		}
 	}
@@ -520,7 +573,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		// already wrote a higher offset (possible if Push order and
 		// flush order diverge under contention) leave it alone.
 		prev, _ := q.store.Get(c.source, c.path)
-		if prev.SyncedOffset >= c.endOffset {
+		if prev.SyncedOffset >= c.endOffset && prev.MtimeUnix == c.mtime {
 			continue
 		}
 		q.store.Put(state.FileState{
@@ -529,6 +582,7 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 			Inode:        c.inode,
 			SyncedOffset: c.endOffset,
 			Size:         c.fileSize,
+			MtimeUnix:    c.mtime,
 			LastSyncedAt: now,
 		})
 	}

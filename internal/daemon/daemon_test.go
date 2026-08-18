@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/config"
+	"github.com/abhirupghosh/code-telemetry/internal/sources"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
 )
 
@@ -438,7 +439,7 @@ func TestHandlePath_DetectsTruncation(t *testing.T) {
 		LastSyncedAt: time.Now().UTC(),
 	})
 
-	d.handlePath(context.Background(), path)
+	d.handlePath(context.Background(), path, false)
 
 	// Bytes shipped should equal the full new body — proving the daemon
 	// re-shipped from offset 0 after detecting truncation.
@@ -494,7 +495,7 @@ func TestHandlePath_ResumesFromZero_WhenInodeUnavailable(t *testing.T) {
 	inodeOfFn = func(os.FileInfo) uint64 { return 0 }
 	defer func() { inodeOfFn = orig }()
 
-	d.handlePath(context.Background(), path)
+	d.handlePath(context.Background(), path, false)
 
 	total, _ := sink.snapshot()
 	if total != int64(len(body)) {
@@ -559,4 +560,79 @@ func TestRun_WaitsForBackgroundGoroutines(t *testing.T) {
 		t.Fatalf("Run returned before background goroutine exited: run=%v, goroutine=%v",
 			returnTime, exitTime)
 	}
+}
+
+// TestCatchup_WaitsWhenQueueFull: two files, buffer cap 1 event.
+// Non-blocking Push used to drop file 2 forever (no later write).
+// PushWait must land both.
+func TestCatchup_WaitsWhenQueueFull(t *testing.T) {
+	root := t.TempDir()
+	claudeRoot := filepath.Join(root, "claude")
+	if err := os.MkdirAll(filepath.Join(claudeRoot, "p"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	write := func(name, uuid string) {
+		t.Helper()
+		line := []byte(`{"type":"user","uuid":"` + uuid + `","sessionId":"sess","timestamp":"2026-05-30T12:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n")
+		if err := os.WriteFile(filepath.Join(claudeRoot, "p", name), line, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write("a.jsonl", "uuid-a")
+	write("b.jsonl", "uuid-b")
+
+	store, err := state.Open(filepath.Join(root, "state.json"))
+	if err != nil {
+		t.Fatalf("state: %v", err)
+	}
+	sink := &fakeSink{}
+	q := newFlushQueue(flushQueueConfig{
+		FlushInterval:     20 * time.Millisecond,
+		MaxEventsPerBatch: 1,
+		MaxBufferedEvents: 1,
+		MaxBufferedBytes:  1 << 30,
+		PushWaitPoll:      5 * time.Millisecond,
+		MinFlushInterval:  time.Millisecond,
+	}, sink, store, func() string { return "" }, silentLogger())
+
+	d := &Daemon{
+		cfg:     &config.Config{ClaudeRoot: claudeRoot, ExtraSources: config.ExtraSourcesConfig{Disabled: true}},
+		log:     silentLogger(),
+		store:   store,
+		queue:   q,
+		sources: []sources.Source{{Name: "claude", Root: claudeRoot}},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go q.Run(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		d.catchup(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("catchup blocked — PushWait did not make progress")
+	}
+
+	pathA := filepath.Join(claudeRoot, "p", "a.jsonl")
+	pathB := filepath.Join(claudeRoot, "p", "b.jsonl")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, okA := store.Get("claude", pathA)
+		_, okB := store.Get("claude", pathB)
+		if okA && okB {
+			return
+		}
+		_ = q.Flush(context.Background())
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, okA := store.Get("claude", pathA)
+	_, okB := store.Get("claude", pathB)
+	t.Fatalf("catchup did not persist both files: a=%v b=%v shipped=%d pending=%d",
+		okA, okB, len(sink.allEvents()), q.pendingCount())
 }
