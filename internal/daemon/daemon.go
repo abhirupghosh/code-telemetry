@@ -747,12 +747,15 @@ func (d *Daemon) shipMemoryStat(ctx context.Context, src sources.Source, path st
 	if !ok {
 		return size, true, nil
 	}
+	ident := src.MemoryIdentity(path)
 	ev, err := parser.StatMemoryFile(
 		tool,
-		sources.MemorySessionID,
+		ident.SessionID,
 		path,
-		src.MemoryRel(path),
-		src.MemoryScope(path),
+		ident.Rel,
+		ident.Scope,
+		ident.Role,
+		ident.ProjectKey,
 		size,
 		mtime,
 		src.IsMemoryStore(path),

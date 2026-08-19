@@ -137,11 +137,25 @@ func TestWalkMemoryTreesWithoutHeavyHomes(t *testing.T) {
 			t.Fatalf("walked a skipped home path: %s", p)
 		}
 	}
-	if claude.SessionID(filepath.Join(proj, "memory", "MEMORY.md")) != MemorySessionID {
-		t.Fatal("memory files must use the synthetic session id")
+	memPath := filepath.Join(proj, "memory", "MEMORY.md")
+	ident := claude.MemoryIdentity(memPath)
+	if ident.Scope != "project" {
+		t.Fatalf("scope=%s", ident.Scope)
 	}
-	if claude.MemoryScope(filepath.Join(proj, "memory", "MEMORY.md")) != "project" {
-		t.Fatalf("scope=%s", claude.MemoryScope(filepath.Join(proj, "memory", "MEMORY.md")))
+	if ident.Role != "index" {
+		t.Fatalf("role=%s", ident.Role)
+	}
+	if ident.ProjectKey != "repo" {
+		t.Fatalf("project_key=%s", ident.ProjectKey)
+	}
+	if ident.Rel != "repo/MEMORY.md" {
+		t.Fatalf("rel=%s", ident.Rel)
+	}
+	if ident.SessionID != MemorySessionPrefix+"repo" {
+		t.Fatalf("session=%s", ident.SessionID)
+	}
+	if claude.SessionID(memPath) != ident.SessionID {
+		t.Fatal("SessionID must match MemoryIdentity")
 	}
 
 	codex := Source{

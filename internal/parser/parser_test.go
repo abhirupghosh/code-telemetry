@@ -336,11 +336,11 @@ func TestStatMemoryFile_MarkdownAndSqlite(t *testing.T) {
 	if err := os.WriteFile(md, []byte("# prefs\nalways open PRs\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ev, err := StatMemoryFile(ToolGrok, "memory", md, "MEMORY.md", "global", 24, 1, false)
+	ev, err := StatMemoryFile(ToolGrok, "memory:global", md, "MEMORY.md", "global", "index", "global", 24, 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ev.Type != EventSessionMeta || ev.ExternalSessionID != "memory" {
+	if ev.Type != EventSessionMeta || ev.ExternalSessionID != "memory:global" {
 		t.Fatalf("got %+v", ev)
 	}
 	var payload map[string]any
@@ -353,8 +353,12 @@ func TestStatMemoryFile_MarkdownAndSqlite(t *testing.T) {
 	if payload["store"] != "markdown" {
 		t.Fatalf("store=%v", payload["store"])
 	}
-	if payload["content"] != nil {
-		t.Fatal("must not ship memory body")
+	if payload["role"] != "index" {
+		t.Fatalf("role=%v", payload["role"])
+	}
+	content, _ := payload["content"].(string)
+	if !strings.Contains(content, "always open PRs") {
+		t.Fatalf("expected body for audit, got %q", content)
 	}
 
 	store := filepath.Join(dir, "memories_1.sqlite")
@@ -365,7 +369,7 @@ func TestStatMemoryFile_MarkdownAndSqlite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ev2, err := StatMemoryFile(ToolCodex, "memory", store, "memories_1.sqlite", "store", st.Size(), st.ModTime().UnixNano(), true)
+	ev2, err := StatMemoryFile(ToolCodex, "memory:store", store, "memories_1.sqlite", "store", "store", "global", st.Size(), st.ModTime().UnixNano(), true)
 	if err != nil {
 		t.Fatal(err)
 	}

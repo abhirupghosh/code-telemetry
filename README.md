@@ -29,12 +29,15 @@ not by pointing Root at the whole `~/.codex` or `~/.grok` home:
 
 | Harness | Where | What we ship |
 | --- | --- | --- |
-| Claude | `~/.claude/projects/<proj>/memory/*.md`, `~/.claude/memory/` | size, lines, sha256 |
-| Codex | `~/.codex/memories/*.md`; `memories_1.sqlite` size only | no WAL, no body |
-| Grok | `~/.grok/memory/**/*.md` | size, lines, sha256 |
+| Claude | `~/.claude/projects/<proj>/memory/*.md`, `~/.claude/memory/` | body ≤64KiB + project_key |
+| Codex | `~/.codex/memories/*.md`; `memories_1.sqlite` size only | no WAL |
+| Grok | `~/.grok/memory/**/*.md` | body ≤64KiB + workspace key |
 
-The markdown body is not uploaded. Session id is the synthetic `memory`
-session per tool so growth is a timeseries, not a stolen chat UUID.
+Chat sessions join Claude memory by encoding cwd (`/` → `-`) to the
+project folder name. Index `MEMORY.md` is **loaded** on the agent path;
+topic files are **available** unless the session Read them. Synthetic
+session ids are `memory:<project_key>` so they stay out of the transcript
+list.
 
 ## Architecture in one diagram
 

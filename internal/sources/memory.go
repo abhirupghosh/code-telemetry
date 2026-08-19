@@ -5,10 +5,25 @@ import (
 	"strings"
 )
 
-// MemorySessionID is the synthetic external_session_id for generated
-// memory-store files. They are cross-session (one tree per tool), so
-// they must not steal a chat UUID from a neighboring JSONL.
-const MemorySessionID = "memory"
+// MemorySessionPrefix namespaces generated-memory events so they
+// never collide with a chat UUID and can be filtered out of the
+// transcript session list.
+const MemorySessionPrefix = "memory:"
+
+// MemorySessionID is the fallback synthetic id (global / unknown).
+const MemorySessionID = MemorySessionPrefix + "global"
+
+// MemoryIdentity is the join key between a memory file and the chat
+// sessions that loaded it. Claude project memory lives next to the
+// JSONL tree: ~/.claude/projects/<project_key>/memory/*.md — chat
+// sessions in that folder share project_key.
+type MemoryIdentity struct {
+	SessionID  string
+	ProjectKey string
+	Rel        string
+	Scope      string
+	Role       string // index | topic | log | store
+}
 
 // IsMemoryRelPath is the watcher-side heuristic: markdown under a
 // memory/ or memories/ directory. Provider ExtraRoots must use those
@@ -89,8 +104,35 @@ func (s Source) inMemoryTree(path string) bool {
 	return false
 }
 
-// MemoryRel is the stable locator inside the memory tree.
+// MemoryRel is the stable locator inside the memory tree. Claude
+// project files include the project key so two MEMORY.md files in
+// different repos do not collapse.
 func (s Source) MemoryRel(path string) string {
+	return s.memoryRelRaw(path)
+}
+
+// MemoryIdentity derives the per-file join key + synthetic session id.
+func (s Source) MemoryIdentity(path string) MemoryIdentity {
+	scope := s.MemoryScope(path)
+	rel := s.memoryRelRaw(path)
+	role := memoryRole(path, rel, scope)
+	key := memoryProjectKey(path, rel, scope)
+	sessionID := MemorySessionID
+	if key != "" && key != "global" {
+		sessionID = MemorySessionPrefix + key
+	} else if scope == "store" {
+		sessionID = MemorySessionPrefix + "store"
+	}
+	return MemoryIdentity{
+		SessionID:  sessionID,
+		ProjectKey: key,
+		Rel:        rel,
+		Scope:      scope,
+		Role:       role,
+	}
+}
+
+func (s Source) memoryRelRaw(path string) string {
 	sep := string(filepath.Separator)
 	for _, r := range s.ExtraRoots {
 		if r != "" && (path == r || strings.HasPrefix(path, r+sep)) {
@@ -104,10 +146,54 @@ func (s Source) MemoryRel(path string) string {
 	for _, dir := range s.MemoryDirNames {
 		needle := "/" + dir + "/"
 		if i := strings.LastIndex(slash, needle); i >= 0 {
-			return slash[i+len(needle):]
+			parent := slash[:i]
+			proj := parent
+			if j := strings.LastIndex(parent, "/"); j >= 0 {
+				proj = parent[j+1:]
+			}
+			rest := slash[i+len(needle):]
+			if proj != "" && proj != "." {
+				return proj + "/" + rest
+			}
+			return rest
 		}
 	}
 	return filepath.Base(path)
+}
+
+func memoryRole(path, rel, scope string) string {
+	if scope == "store" {
+		return "store"
+	}
+	if scope == "session" || strings.Contains(rel, "/sessions/") {
+		return "log"
+	}
+	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case "memory.md", "memory_summary.md", "raw_memories.md":
+		return "index"
+	}
+	return "topic"
+}
+
+func memoryProjectKey(path, rel, scope string) string {
+	switch scope {
+	case "global", "store":
+		return "global"
+	case "project":
+		slash := filepath.ToSlash(path)
+		if i := strings.LastIndex(slash, "/memory/"); i > 0 {
+			parent := slash[:i]
+			if j := strings.LastIndex(parent, "/"); j >= 0 {
+				return parent[j+1:]
+			}
+			return parent
+		}
+	}
+	if slash := strings.IndexByte(rel, '/'); slash > 0 {
+		return rel[:slash]
+	}
+	return "global"
 }
 
 // MemoryScope classifies a memory file for analytics.
@@ -125,13 +211,13 @@ func (s Source) MemoryScope(path string) string {
 	if strings.Contains(slash, "/sessions/") {
 		return "session"
 	}
-	rel := s.MemoryRel(path)
-	if strings.Contains(rel, "/") {
-		return "workspace"
-	}
 	slashRoot := filepath.ToSlash(s.Root)
 	if strings.Contains(slashRoot, "/projects") && strings.Contains(slash, "/memory/") {
 		return "project"
+	}
+	rel := s.memoryRelRaw(path)
+	if strings.Contains(rel, "/") {
+		return "workspace"
 	}
 	return "global"
 }

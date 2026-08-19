@@ -96,7 +96,7 @@ var snapshotFileNames = map[string]struct{}{
 //	        .../workflows/wf_<id>/state.json          → wf_<id>
 func (s Source) SessionID(path string) string {
 	if s.IsMemoryPath(path) {
-		return MemorySessionID
+		return s.MemoryIdentity(path).SessionID
 	}
 	base := filepath.Base(path)
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
