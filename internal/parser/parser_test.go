@@ -21,6 +21,7 @@ func TestParseClaude_MapsCanonicalTypes(t *testing.T) {
 		`{"type":"system","uuid":"u3","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:02.000Z","content":"system note","subtype":"info"}`,
 		`{"type":"attachment","uuid":"u4","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:03.000Z","attachment":{"type":"hook_success","stdout":"ok"}}`,
 		`{"type":"attachment","uuid":"u5","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:04.000Z","attachment":{"type":"task_reminder","itemCount":3}}`,
+		`{"type":"attachment","uuid":"u6","sessionId":"sess-abc","timestamp":"2026-05-30T12:00:04.500Z","cwd":"/repo/apps/api","attachment":{"type":"nested_memory","path":"/repo/apps/api/CLAUDE.md"}}`,
 		`{"type":"file-history-snapshot","messageId":"m1","snapshot":{}}`,
 		`{"type":"bridge-session","sessionId":"sess-abc","bridgeSessionId":"x","lastSequenceNum":1}`,
 		`{"type":"ai-title","sessionId":"sess-abc","aiTitle":"foo"}`,
@@ -38,6 +39,7 @@ func TestParseClaude_MapsCanonicalTypes(t *testing.T) {
 		EventSystemMessage,
 		EventHookEvent,
 		EventPlanUpdate,
+		EventAttachment,
 		EventRaw,
 		EventRaw,
 		EventRaw,
@@ -322,6 +324,30 @@ func TestParseCodex_BadJSONIsLoggedNotFatal(t *testing.T) {
 	}
 	if len(errs) != 1 {
 		t.Errorf("want 1 parse error, got %d", len(errs))
+	}
+}
+
+func TestParseGrok_PromptContextAgentsMdIsSessionMeta(t *testing.T) {
+	t.Parallel()
+	chunk := `{"version":1,"working_directory":"/repo","agents_md_files":[{"file_name":"CLAUDE.md","file_path":"/repo/CLAUDE.md","content":"# Neura"}]}` + "\n"
+	events, errs := Parse(ToolGrok, "grok-sess", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %+v", errs)
+	}
+	if len(events) != 1 || events[0].Type != EventSessionMeta {
+		t.Fatalf("got %+v", events)
+	}
+}
+
+func TestParseCodex_WorldStateIsSessionMeta(t *testing.T) {
+	t.Parallel()
+	chunk := `{"type":"world_state","timestamp":"2026-05-25T15:24:32Z","payload":{"state":{"agents_md":{"directory":"/repo","text":"# CLAUDE.md"}}}}` + "\n"
+	events, errs := Parse(ToolCodex, "c", []byte(chunk))
+	if len(errs) != 0 {
+		t.Fatalf("errs: %+v", errs)
+	}
+	if len(events) != 1 || events[0].Type != EventSessionMeta {
+		t.Fatalf("got %+v", events)
 	}
 }
 

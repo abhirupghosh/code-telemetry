@@ -171,7 +171,11 @@ func buildSources(cfg *config.Config) []sources.Source {
 		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
 	}
 	if cfg.GrokRoot != "" {
-		out = append(out, sources.Source{Name: "grok", Root: cfg.GrokRoot})
+		out = append(out, sources.Source{
+			Name:           "grok",
+			Root:           cfg.GrokRoot,
+			ExtraBasenames: []string{"prompt_context.json"},
+		})
 	}
 	return out
 }
@@ -239,7 +243,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return errors.New("no source roots present on this machine")
 	}
 
-	w, err := watcher.New(d.log, roots, files)
+	w, err := watcher.New(d.log, roots, files, sources.ExtraBasenameSet(d.sources)...)
 	if err != nil {
 		return err
 	}
@@ -457,7 +461,7 @@ func (d *Daemon) sweepUnsynced(ctx context.Context) {
 			}
 			prev, ok := d.store.Get(s.Name, p)
 			if ok && prev.SyncedOffset >= info.Size() &&
-				(!sources.IsSnapshot(p) ||
+				(!s.IsSnapshotPath(p) ||
 					(prev.MtimeUnix != 0 && prev.MtimeUnix == info.ModTime().UnixNano())) {
 				continue
 			}
@@ -514,12 +518,12 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	// in place. A same-size rewrite must still re-ship so existing
 	// sessions pick up updated remotes / workflow status. Append-only
 	// JSONL is unchanged: offset >= size means nothing new.
-	if sources.IsSnapshot(path) && prev.MtimeUnix != mtime {
+	if src.IsSnapshotPath(path) && prev.MtimeUnix != mtime {
 		// mtime==0 is pre-upgrade state: force one reship so we stamp
 		// mtime. A same-size rewrite with a new mtime also resets.
 		prev.SyncedOffset = 0
 	}
-	if prev.SyncedOffset >= size && (!sources.IsSnapshot(path) || (prev.MtimeUnix != 0 && prev.MtimeUnix == mtime)) {
+	if prev.SyncedOffset >= size && (!src.IsSnapshotPath(path) || (prev.MtimeUnix != 0 && prev.MtimeUnix == mtime)) {
 		return
 	}
 

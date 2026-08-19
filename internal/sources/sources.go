@@ -20,6 +20,13 @@ type Source struct {
 	// Files is an explicit list of paths to tail. Useful for top-level files
 	// like ~/.claude/history.jsonl that don't live under Root.
 	Files []string
+	// ExtraBasenames are harness-specific sidecars that are not JSONL
+	// and are not in the global snapshot list. They rewrite in place
+	// (treated as snapshots) and are live-watched. When a provider
+	// starts writing a new on-disk file, add the basename here on that
+	// Source — not to skip/snapshot maps or the watcher — so
+	// Claude/Codex/Grok stay independently evolvable.
+	ExtraBasenames []string
 }
 
 // skipDirNames are never descended into. These hold large or non-transcript
@@ -46,7 +53,6 @@ var skipDirNames = map[string]struct{}{
 // checkpoints or prompts, not chat/graph evidence.
 var skipFileNames = map[string]struct{}{
 	"rewind_points.jsonl":  {},
-	"prompt_context.json":  {},
 	"prompt_history.jsonl": {},
 	"updates.jsonl":        {},
 	"system_prompt.txt":    {},
@@ -116,9 +122,10 @@ func (s Source) SessionID(path string) string {
 	}
 }
 
-// IsSnapshot reports whether path is an in-place JSON sidecar. Those
-// files are re-read in full when mtime changes (existing session
-// update), not tailed as JSONL.
+// IsSnapshot reports whether path is a globally-known in-place JSON
+// sidecar. Provider extras are *not* listed here — use
+// Source.IsSnapshotPath so a Grok-only file does not become a Claude
+// ingest rule.
 func IsSnapshot(path string) bool {
 	base := filepath.Base(path)
 	if _, ok := snapshotFileNames[base]; ok {
@@ -129,6 +136,22 @@ func IsSnapshot(path string) bool {
 	}
 	if strings.HasPrefix(base, "wf_") && strings.HasSuffix(base, ".json") {
 		return true
+	}
+	return false
+}
+
+// IsSnapshotPath is the per-harness snapshot gate used by the tailer.
+// ExtraBasenames rewrite in place, so they reship on mtime like the
+// global snapshot list.
+func (s Source) IsSnapshotPath(path string) bool {
+	if IsSnapshot(path) {
+		return true
+	}
+	base := filepath.Base(path)
+	for _, name := range s.ExtraBasenames {
+		if base == name {
+			return true
+		}
 	}
 	return false
 }
@@ -180,7 +203,7 @@ func (s Source) Walk() ([]string, error) {
 			}
 			return nil
 		}
-		if IsIngestPath(path) {
+		if s.MatchFile(path) {
 			out = append(out, path)
 		}
 		return nil
@@ -188,8 +211,37 @@ func (s Source) Walk() ([]string, error) {
 	return out, err
 }
 
-// Owns reports whether a path belongs to this source (used to route fsnotify
-// events). A path matches if it equals one of Files or sits under Root.
+// MatchFile is the per-harness ingest gate. JSONL + global snapshots
+// are shared; ExtraBasenames is the provider-specific extension point.
+func (s Source) MatchFile(path string) bool {
+	if IsIngestPath(path) {
+		return true
+	}
+	base := filepath.Base(path)
+	for _, name := range s.ExtraBasenames {
+		if base == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtraBasenameSet unions ExtraBasenames for the shared fsnotify watcher.
+func ExtraBasenameSet(srcs []Source) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, s := range srcs {
+		for _, name := range s.ExtraBasenames {
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 func (s Source) Owns(path string) bool {
 	for _, p := range s.Files {
 		if p == path {

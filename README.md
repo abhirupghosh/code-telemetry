@@ -8,14 +8,21 @@ files and ships new bytes to Neura, which forwards them to S3.
 
 ## What it does
 
-Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`, the
-top-level prompt-history files, and `~/.codex/logs_2.sqlite`, then ships
-new bytes / rows / snapshots to Neura with byte-offset idempotency. Also
-extracts each agent's `cwd` from every transcript line, resolves it to git
-context (remote, repo, branch, commit, worktree flag) **while the
-directory still exists on disk**, and uploads the resolved entry to the
-cwd-context endpoint. See `docs/cwd-context-endpoint.md` for the wire
-contract.
+Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`,
+`~/.grok/sessions/**`, the top-level prompt-history files, and
+`~/.codex/logs_2.sqlite`, then ships new bytes / rows / snapshots to
+Neura with byte-offset idempotency. Heavy provider dirs (`tool-results`,
+`terminal`, `compaction*`, `file-history`, caches) are never walked.
+Also extracts each agent's `cwd` from every transcript line, resolves
+it to git context (remote, repo, branch, commit, worktree flag) **while
+the directory still exists on disk**, and uploads the resolved entry to
+the cwd-context endpoint. See `docs/cwd-context-endpoint.md` for the
+wire contract.
+
+New on-disk files from a provider go on that source's `ExtraBasenames`
+(example: Grok `prompt_context.json`). The daemon maps the JSON to a
+Neura event type and ships the object verbatim; meaning (inject vs
+read, file graph) is derived server-side.
 
 ## Architecture in one diagram
 

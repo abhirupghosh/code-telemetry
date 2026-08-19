@@ -23,11 +23,17 @@
 //
 //   - It does NOT extract semantic fields (tool_name, cwd, semantic
 //     category, synthetic-user detection, attachment subtype, MCP
-//     resource name). Those derivations belong server-side reading
-//     telemetry_events.payload jsonb — duplicating them in Go would
-//     fork the analytics pipeline.
+//     resource name, inject-vs-read). Those derivations belong
+//     server-side reading telemetry_events.payload jsonb —
+//     duplicating them in Go would fork the analytics pipeline.
 //   - It does NOT validate timestamps or rewrite payloads. Garbage in
 //     stays garbage in until server-side validation lands.
+//
+// Harness-format changes land in three places, not in the watcher:
+//
+//  1. sources.Source.ExtraBasenames — new on-disk sidecar file
+//  2. parseClaude / parseCodex / classifyGrokLine — new JSONL type
+//  3. Neura extractors (_from_claude / _from_codex / _from_grok)
 package parser
 
 import (
@@ -397,7 +403,7 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 
 		var et EventType
 		switch env.Type {
-		case "session_meta":
+		case "session_meta", "world_state":
 			et = EventSessionMeta
 		case "turn_context":
 			et = EventTurnContext
@@ -536,6 +542,9 @@ func classifyGrokLine(raw map[string]json.RawMessage) EventType {
 	case "phase_changed", "phase_entered":
 		return EventPhaseChanged
 	case "session_meta", "summary":
+		return EventSessionMeta
+	}
+	if raw["agents_md_files"] != nil {
 		return EventSessionMeta
 	}
 

@@ -61,12 +61,13 @@ func TestWalkSkipsHeavyDirsAndAllowsSidecars(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, "sess", "chat_history.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "summary.json"), `{"info":{"id":"s"}}`)
+	mustWrite(t, filepath.Join(root, "sess", "prompt_context.json"), `{"agents_md_files":[]}`)
 	mustWrite(t, filepath.Join(root, "sess", "rewind_points.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "tool-results", "abc.txt"), "huge")
 	mustWrite(t, filepath.Join(root, "sess", "terminal", "1.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "subagents", "child", "meta.json"), `{}`)
 
-	src := Source{Name: "grok", Root: root}
+	src := Source{Name: "grok", Root: root, ExtraBasenames: []string{"prompt_context.json"}}
 	paths, err := src.Walk()
 	if err != nil {
 		t.Fatal(err)
@@ -75,11 +76,22 @@ func TestWalkSkipsHeavyDirsAndAllowsSidecars(t *testing.T) {
 	for _, p := range paths {
 		got[filepath.Base(p)] = true
 	}
-	if !got["chat_history.jsonl"] || !got["summary.json"] || !got["meta.json"] {
+	if !got["chat_history.jsonl"] || !got["summary.json"] || !got["meta.json"] || !got["prompt_context.json"] {
 		t.Fatalf("missing expected ingest files: %v", paths)
 	}
 	if got["rewind_points.jsonl"] || got["abc.txt"] || got["1.jsonl"] {
 		t.Fatalf("walked a skipped path: %v", paths)
+	}
+
+	plain := Source{Name: "claude", Root: root}
+	plainPaths, err := plain.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range plainPaths {
+		if filepath.Base(p) == "prompt_context.json" {
+			t.Fatalf("claude walk ingested grok extra %s", p)
+		}
 	}
 }
 
@@ -88,8 +100,21 @@ func TestIsSnapshot(t *testing.T) {
 	if !IsSnapshot("/x/summary.json") || !IsSnapshot("/x/agent-a.meta.json") || !IsSnapshot("/x/wf_1.json") {
 		t.Fatal("expected snapshots")
 	}
+	if IsSnapshot("/x/prompt_context.json") {
+		t.Fatal("provider extras must not be global snapshots")
+	}
 	if IsSnapshot("/x/chat_history.jsonl") {
 		t.Fatal("jsonl is not a snapshot")
+	}
+	grok := Source{Name: "grok", ExtraBasenames: []string{"prompt_context.json"}}
+	if !grok.IsSnapshotPath("/x/prompt_context.json") || !grok.IsSnapshotPath("/x/summary.json") {
+		t.Fatal("expected grok extras and global snapshots")
+	}
+	if grok.IsSnapshotPath("/x/chat_history.jsonl") {
+		t.Fatal("jsonl is not a snapshot")
+	}
+	if (Source{Name: "claude"}).IsSnapshotPath("/x/prompt_context.json") {
+		t.Fatal("claude must not snapshot grok extras")
 	}
 }
 

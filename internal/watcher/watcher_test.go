@@ -249,3 +249,25 @@ func TestCloseDoesNotRacePendingDebounce(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond)
 }
+
+func TestMatchFile_JSONLAndExtraBasenames(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w, err := New(log, []string{"/tmp"}, nil, "prompt_context.json")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if !w.matchFile("/sess/chat.jsonl") {
+		t.Fatal("jsonl must match")
+	}
+	if !w.matchFile("/sess/prompt_context.json") {
+		t.Fatal("grok extra basename must match")
+	}
+	if w.matchFile("/sess/summary.json") {
+		t.Fatal("global snapshots are catchup/sweep, not extra-watched")
+	}
+	if w.matchFile("/sess/tool-results/abc.txt") {
+		t.Fatal("skipped blobs must not match")
+	}
+}
