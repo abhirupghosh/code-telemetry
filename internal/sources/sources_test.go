@@ -61,12 +61,13 @@ func TestWalkSkipsHeavyDirsAndAllowsSidecars(t *testing.T) {
 	root := t.TempDir()
 	mustWrite(t, filepath.Join(root, "sess", "chat_history.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "summary.json"), `{"info":{"id":"s"}}`)
+	mustWrite(t, filepath.Join(root, "sess", "prompt_context.json"), `{"agents_md_files":[]}`)
 	mustWrite(t, filepath.Join(root, "sess", "rewind_points.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "tool-results", "abc.txt"), "huge")
 	mustWrite(t, filepath.Join(root, "sess", "terminal", "1.jsonl"), "{}\n")
 	mustWrite(t, filepath.Join(root, "sess", "subagents", "child", "meta.json"), `{}`)
 
-	src := Source{Name: "grok", Root: root}
+	src := Source{Name: "grok", Root: root, ExtraBasenames: []string{"prompt_context.json"}}
 	paths, err := src.Walk()
 	if err != nil {
 		t.Fatal(err)
@@ -75,11 +76,143 @@ func TestWalkSkipsHeavyDirsAndAllowsSidecars(t *testing.T) {
 	for _, p := range paths {
 		got[filepath.Base(p)] = true
 	}
-	if !got["chat_history.jsonl"] || !got["summary.json"] || !got["meta.json"] {
+	if !got["chat_history.jsonl"] || !got["summary.json"] || !got["meta.json"] || !got["prompt_context.json"] {
 		t.Fatalf("missing expected ingest files: %v", paths)
 	}
 	if got["rewind_points.jsonl"] || got["abc.txt"] || got["1.jsonl"] {
 		t.Fatalf("walked a skipped path: %v", paths)
+	}
+
+	plain := Source{Name: "claude", Root: root}
+	plainPaths, err := plain.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range plainPaths {
+		if filepath.Base(p) == "prompt_context.json" {
+			t.Fatalf("claude walk ingested grok extra %s", p)
+		}
+	}
+}
+
+func TestWalkMemoryTreesWithoutHeavyHomes(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	proj := filepath.Join(home, "projects", "repo")
+	mustWrite(t, filepath.Join(proj, "sess.jsonl"), "{}\n")
+	mustWrite(t, filepath.Join(proj, "memory", "MEMORY.md"), "# notes\n")
+	mustWrite(t, filepath.Join(proj, "memory", "debugging.md"), "detail\n")
+	mustWrite(t, filepath.Join(home, "memory", "MEMORY.md"), "global\n")
+	mustWrite(t, filepath.Join(home, "memories", "memory_summary.md"), "sum\n")
+	mustWrite(t, filepath.Join(home, "memories", "MEMORY.md"), "codex\n")
+	mustWrite(t, filepath.Join(home, "memory", "slug-abcd1234", "sessions", "2026-08-19.md"), "log\n")
+	mustWrite(t, filepath.Join(home, "memtrace", "1.jsonl"), "skip\n")
+	mustWrite(t, filepath.Join(home, "worktrees", "x", "AGENTS.md"), "skip\n")
+	store := filepath.Join(home, "memories_1.sqlite")
+	mustWrite(t, store, "sqlite")
+	mustWrite(t, store+"-wal", "wal-churn")
+
+	claude := Source{
+		Name:           "claude",
+		Root:           filepath.Join(home, "projects"),
+		MemoryDirNames: []string{"memory"},
+		ExtraRoots:     []string{filepath.Join(home, "memory")},
+	}
+	paths, err := claude.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range paths {
+		got[filepath.ToSlash(p)] = true
+	}
+	if !got[filepath.ToSlash(filepath.Join(proj, "memory", "MEMORY.md"))] {
+		t.Fatalf("claude project memory missing: %v", paths)
+	}
+	if !got[filepath.ToSlash(filepath.Join(home, "memory", "MEMORY.md"))] {
+		t.Fatalf("claude global memory missing: %v", paths)
+	}
+	for p := range got {
+		if filepath.Base(p) == "1.jsonl" || filepath.Base(p) == "AGENTS.md" && filepath.Base(filepath.Dir(p)) == "x" {
+			t.Fatalf("walked a skipped home path: %s", p)
+		}
+	}
+	memPath := filepath.Join(proj, "memory", "MEMORY.md")
+	ident := claude.MemoryIdentity(memPath)
+	if ident.Scope != "project" {
+		t.Fatalf("scope=%s", ident.Scope)
+	}
+	if ident.Role != "index" {
+		t.Fatalf("role=%s", ident.Role)
+	}
+	if ident.ProjectKey != "repo" {
+		t.Fatalf("project_key=%s", ident.ProjectKey)
+	}
+	if ident.Rel != "repo/MEMORY.md" {
+		t.Fatalf("rel=%s", ident.Rel)
+	}
+	if ident.SessionID != MemorySessionPrefix+"repo" {
+		t.Fatalf("session=%s", ident.SessionID)
+	}
+	if claude.SessionID(memPath) != ident.SessionID {
+		t.Fatal("SessionID must match MemoryIdentity")
+	}
+
+	codex := Source{
+		Name:         "codex",
+		Root:         filepath.Join(home, "sessions"),
+		ExtraRoots:   []string{filepath.Join(home, "memories")},
+		MemoryStores: []string{store},
+	}
+	cpaths, err := codex.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgot := map[string]bool{}
+	for _, p := range cpaths {
+		cgot[filepath.Base(p)] = true
+	}
+	if !cgot["memory_summary.md"] || !cgot["MEMORY.md"] || !cgot["memories_1.sqlite"] {
+		t.Fatalf("codex memory walk: %v", cpaths)
+	}
+	if cgot["memories_1.sqlite-wal"] {
+		t.Fatal("must not ingest sqlite WAL")
+	}
+
+	grok := Source{
+		Name:       "grok",
+		Root:       filepath.Join(home, "sessions"),
+		ExtraRoots: []string{filepath.Join(home, "memory")},
+	}
+	gpaths, err := grok.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSessionLog bool
+	for _, p := range gpaths {
+		if filepath.Base(p) == "2026-08-19.md" {
+			sawSessionLog = true
+			if grok.MemoryScope(p) != "session" {
+				t.Fatalf("session log scope=%s", grok.MemoryScope(p))
+			}
+		}
+		if filepath.Base(p) == "1.jsonl" {
+			t.Fatal("grok memtrace must stay skipped")
+		}
+	}
+	if !sawSessionLog {
+		t.Fatalf("missing grok session memory log: %v", gpaths)
+	}
+}
+
+func TestSiblingHomePathRejectsFilesystemRoot(t *testing.T) {
+	t.Parallel()
+	if got := SiblingHomePath("/c", "memory"); got != "" {
+		t.Fatalf("root parent must not walk /memory, got %q", got)
+	}
+	got := SiblingHomePath("/home/a/.codex/sessions", "memories")
+	if got != "/home/a/.codex/memories" {
+		t.Fatalf("got %q", got)
 	}
 }
 
@@ -88,8 +221,21 @@ func TestIsSnapshot(t *testing.T) {
 	if !IsSnapshot("/x/summary.json") || !IsSnapshot("/x/agent-a.meta.json") || !IsSnapshot("/x/wf_1.json") {
 		t.Fatal("expected snapshots")
 	}
+	if IsSnapshot("/x/prompt_context.json") {
+		t.Fatal("provider extras must not be global snapshots")
+	}
 	if IsSnapshot("/x/chat_history.jsonl") {
 		t.Fatal("jsonl is not a snapshot")
+	}
+	grok := Source{Name: "grok", ExtraBasenames: []string{"prompt_context.json"}}
+	if !grok.IsSnapshotPath("/x/prompt_context.json") || !grok.IsSnapshotPath("/x/summary.json") {
+		t.Fatal("expected grok extras and global snapshots")
+	}
+	if grok.IsSnapshotPath("/x/chat_history.jsonl") {
+		t.Fatal("jsonl is not a snapshot")
+	}
+	if (Source{Name: "claude"}).IsSnapshotPath("/x/prompt_context.json") {
+		t.Fatal("claude must not snapshot grok extras")
 	}
 }
 
