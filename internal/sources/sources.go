@@ -27,6 +27,19 @@ type Source struct {
 	// Source — not to skip/snapshot maps or the watcher — so
 	// Claude/Codex/Grok stay independently evolvable.
 	ExtraBasenames []string
+	// ExtraRoots are additional walk roots outside Root. Used for
+	// generated memory trees that sit next to sessions
+	// (~/.codex/memories, ~/.grok/memory) so we do not have to point
+	// Root at the whole ~/.codex or ~/.grok home (those hold
+	// logs_2.sqlite, worktrees, relocations).
+	ExtraRoots []string
+	// MemoryDirNames are directory names under Root that hold
+	// generated memory markdown (Claude projects/<proj>/memory/).
+	MemoryDirNames []string
+	// MemoryStores are opaque local stores we only stat (size/mtime),
+	// never open. Codex memories_1.sqlite lives here; the WAL is
+	// ignored because it churns constantly.
+	MemoryStores []string
 }
 
 // skipDirNames are never descended into. These hold large or non-transcript
@@ -47,6 +60,9 @@ var skipDirNames = map[string]struct{}{
 	"bundled":                {},
 	"node_modules":           {},
 	".git":                   {},
+	"memtrace":               {}, // Grok debug traces, not memory
+	"worktrees":              {},
+	"relocations":            {},
 }
 
 // skipFileNames are JSONL/JSON that look like transcripts but are
@@ -79,6 +95,9 @@ var snapshotFileNames = map[string]struct{}{
 //	        .../subagents/<child-id>/meta.json        → <child-id>
 //	        .../workflows/wf_<id>/state.json          → wf_<id>
 func (s Source) SessionID(path string) string {
+	if s.IsMemoryPath(path) {
+		return MemorySessionID
+	}
 	base := filepath.Base(path)
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 	stem = strings.TrimSuffix(stem, ".meta")
@@ -144,7 +163,7 @@ func IsSnapshot(path string) bool {
 // ExtraBasenames rewrite in place, so they reship on mtime like the
 // global snapshot list.
 func (s Source) IsSnapshotPath(path string) bool {
-	if IsSnapshot(path) {
+	if IsSnapshot(path) || s.IsMemoryPath(path) {
 		return true
 	}
 	base := filepath.Base(path)
@@ -187,33 +206,52 @@ func (s Source) Walk() ([]string, error) {
 			out = append(out, p)
 		}
 	}
-	if s.Root == "" {
-		return out, nil
+	for _, p := range s.MemoryStores {
+		if _, err := os.Stat(p); err == nil {
+			out = append(out, p)
+		}
 	}
-	err := filepath.WalkDir(s.Root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if path == s.Root {
-				return err
+	roots := make([]string, 0, 1+len(s.ExtraRoots))
+	if s.Root != "" {
+		roots = append(roots, s.Root)
+	}
+	roots = append(roots, s.ExtraRoots...)
+	var first error
+	for _, root := range roots {
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if path == root {
+					return err
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if path != root && ShouldSkipDir(d.Name()) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if s.MatchFile(path) {
+				out = append(out, path)
 			}
 			return nil
+		})
+		if err != nil && first == nil {
+			first = err
 		}
-		if d.IsDir() {
-			if path != s.Root && ShouldSkipDir(d.Name()) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if s.MatchFile(path) {
-			out = append(out, path)
-		}
-		return nil
-	})
-	return out, err
+	}
+	return out, first
 }
 
 // MatchFile is the per-harness ingest gate. JSONL + global snapshots
 // are shared; ExtraBasenames is the provider-specific extension point.
 func (s Source) MatchFile(path string) bool {
+	if s.IsMemoryPath(path) {
+		return true
+	}
 	if IsIngestPath(path) {
 		return true
 	}
@@ -248,8 +286,19 @@ func (s Source) Owns(path string) bool {
 			return true
 		}
 	}
-	if s.Root != "" && strings.HasPrefix(path, s.Root+string(os.PathSeparator)) {
+	for _, p := range s.MemoryStores {
+		if p == path {
+			return true
+		}
+	}
+	sep := string(os.PathSeparator)
+	if s.Root != "" && (path == s.Root || strings.HasPrefix(path, s.Root+sep)) {
 		return true
+	}
+	for _, r := range s.ExtraRoots {
+		if path == r || strings.HasPrefix(path, r+sep) {
+			return true
+		}
 	}
 	return false
 }

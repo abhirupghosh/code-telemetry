@@ -95,6 +95,113 @@ func TestWalkSkipsHeavyDirsAndAllowsSidecars(t *testing.T) {
 	}
 }
 
+func TestWalkMemoryTreesWithoutHeavyHomes(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	proj := filepath.Join(home, "projects", "repo")
+	mustWrite(t, filepath.Join(proj, "sess.jsonl"), "{}\n")
+	mustWrite(t, filepath.Join(proj, "memory", "MEMORY.md"), "# notes\n")
+	mustWrite(t, filepath.Join(proj, "memory", "debugging.md"), "detail\n")
+	mustWrite(t, filepath.Join(home, "memory", "MEMORY.md"), "global\n")
+	mustWrite(t, filepath.Join(home, "memories", "memory_summary.md"), "sum\n")
+	mustWrite(t, filepath.Join(home, "memories", "MEMORY.md"), "codex\n")
+	mustWrite(t, filepath.Join(home, "memory", "slug-abcd1234", "sessions", "2026-08-19.md"), "log\n")
+	mustWrite(t, filepath.Join(home, "memtrace", "1.jsonl"), "skip\n")
+	mustWrite(t, filepath.Join(home, "worktrees", "x", "AGENTS.md"), "skip\n")
+	store := filepath.Join(home, "memories_1.sqlite")
+	mustWrite(t, store, "sqlite")
+	mustWrite(t, store+"-wal", "wal-churn")
+
+	claude := Source{
+		Name:           "claude",
+		Root:           filepath.Join(home, "projects"),
+		MemoryDirNames: []string{"memory"},
+		ExtraRoots:     []string{filepath.Join(home, "memory")},
+	}
+	paths, err := claude.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range paths {
+		got[filepath.ToSlash(p)] = true
+	}
+	if !got[filepath.ToSlash(filepath.Join(proj, "memory", "MEMORY.md"))] {
+		t.Fatalf("claude project memory missing: %v", paths)
+	}
+	if !got[filepath.ToSlash(filepath.Join(home, "memory", "MEMORY.md"))] {
+		t.Fatalf("claude global memory missing: %v", paths)
+	}
+	for p := range got {
+		if filepath.Base(p) == "1.jsonl" || filepath.Base(p) == "AGENTS.md" && filepath.Base(filepath.Dir(p)) == "x" {
+			t.Fatalf("walked a skipped home path: %s", p)
+		}
+	}
+	if claude.SessionID(filepath.Join(proj, "memory", "MEMORY.md")) != MemorySessionID {
+		t.Fatal("memory files must use the synthetic session id")
+	}
+	if claude.MemoryScope(filepath.Join(proj, "memory", "MEMORY.md")) != "project" {
+		t.Fatalf("scope=%s", claude.MemoryScope(filepath.Join(proj, "memory", "MEMORY.md")))
+	}
+
+	codex := Source{
+		Name:         "codex",
+		Root:         filepath.Join(home, "sessions"),
+		ExtraRoots:   []string{filepath.Join(home, "memories")},
+		MemoryStores: []string{store},
+	}
+	cpaths, err := codex.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgot := map[string]bool{}
+	for _, p := range cpaths {
+		cgot[filepath.Base(p)] = true
+	}
+	if !cgot["memory_summary.md"] || !cgot["MEMORY.md"] || !cgot["memories_1.sqlite"] {
+		t.Fatalf("codex memory walk: %v", cpaths)
+	}
+	if cgot["memories_1.sqlite-wal"] {
+		t.Fatal("must not ingest sqlite WAL")
+	}
+
+	grok := Source{
+		Name:       "grok",
+		Root:       filepath.Join(home, "sessions"),
+		ExtraRoots: []string{filepath.Join(home, "memory")},
+	}
+	gpaths, err := grok.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSessionLog bool
+	for _, p := range gpaths {
+		if filepath.Base(p) == "2026-08-19.md" {
+			sawSessionLog = true
+			if grok.MemoryScope(p) != "session" {
+				t.Fatalf("session log scope=%s", grok.MemoryScope(p))
+			}
+		}
+		if filepath.Base(p) == "1.jsonl" {
+			t.Fatal("grok memtrace must stay skipped")
+		}
+	}
+	if !sawSessionLog {
+		t.Fatalf("missing grok session memory log: %v", gpaths)
+	}
+}
+
+func TestSiblingHomePathRejectsFilesystemRoot(t *testing.T) {
+	t.Parallel()
+	if got := SiblingHomePath("/c", "memory"); got != "" {
+		t.Fatalf("root parent must not walk /memory, got %q", got)
+	}
+	got := SiblingHomePath("/home/a/.codex/sessions", "memories")
+	if got != "/home/a/.codex/memories" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestIsSnapshot(t *testing.T) {
 	t.Parallel()
 	if !IsSnapshot("/x/summary.json") || !IsSnapshot("/x/agent-a.meta.json") || !IsSnapshot("/x/wf_1.json") {

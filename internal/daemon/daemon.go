@@ -167,17 +167,37 @@ func buildSources(cfg *config.Config) []sources.Source {
 		}
 	}
 	out := []sources.Source{
-		{Name: "claude", Root: cfg.ClaudeRoot, Files: claudeFiles},
-		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
+		{
+			Name:           "claude",
+			Root:           cfg.ClaudeRoot,
+			Files:          claudeFiles,
+			MemoryDirNames: []string{"memory"},
+			ExtraRoots:     nonEmpty(sources.SiblingHomePath(cfg.ClaudeRoot, "memory")),
+		},
+		{
+			Name:         "codex",
+			Root:         cfg.CodexRoot,
+			Files:        codexFiles,
+			ExtraRoots:   nonEmpty(sources.SiblingHomePath(cfg.CodexRoot, "memories")),
+			MemoryStores: nonEmpty(sources.SiblingHomePath(cfg.CodexRoot, "memories_1.sqlite")),
+		},
 	}
 	if cfg.GrokRoot != "" {
 		out = append(out, sources.Source{
 			Name:           "grok",
 			Root:           cfg.GrokRoot,
 			ExtraBasenames: []string{"prompt_context.json"},
+			ExtraRoots:     nonEmpty(sources.SiblingHomePath(cfg.GrokRoot, "memory")),
 		})
 	}
 	return out
+}
+
+func nonEmpty(path string) []string {
+	if path == "" {
+		return nil
+	}
+	return []string{path}
 }
 
 func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Client) (*conductor.Reader, error) {
@@ -233,7 +253,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.log.Info("source root missing, skipping", "name", s.Name, "root", s.Root)
 			}
 		}
+		for _, r := range s.ExtraRoots {
+			if _, err := os.Stat(r); err == nil {
+				roots = append(roots, r)
+			}
+		}
 		for _, f := range s.Files {
+			if _, err := os.Stat(filepath.Dir(f)); err == nil {
+				files = append(files, f)
+			}
+		}
+		for _, f := range s.MemoryStores {
 			if _, err := os.Stat(filepath.Dir(f)); err == nil {
 				files = append(files, f)
 			}
@@ -582,6 +612,9 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 }
 
 func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string, start, fileEnd int64, inode uint64, mtime int64, wait bool) (next int64, accepted bool, err error) {
+	if src.IsMemoryPath(path) {
+		return d.shipMemoryStat(ctx, src, path, fileEnd, inode, mtime, wait)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return start, false, err
@@ -707,6 +740,45 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 		return start, false, nil
 	}
 	return endOffset, true, nil
+}
+
+func (d *Daemon) shipMemoryStat(ctx context.Context, src sources.Source, path string, size int64, inode uint64, mtime int64, wait bool) (next int64, accepted bool, err error) {
+	tool, ok := toolFromSourceName(src.Name)
+	if !ok {
+		return size, true, nil
+	}
+	ev, err := parser.StatMemoryFile(
+		tool,
+		sources.MemorySessionID,
+		path,
+		src.MemoryRel(path),
+		src.MemoryScope(path),
+		size,
+		mtime,
+		src.IsMemoryStore(path),
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	env := eventEnvelope{
+		Event:     ev,
+		Source:    src.Name,
+		Path:      path,
+		Inode:     inode,
+		FileSize:  size,
+		MtimeUnix: mtime,
+		EndOffset: size,
+	}
+	if wait {
+		if err := d.queue.PushWait(ctx, []eventEnvelope{env}); err != nil {
+			return 0, false, err
+		}
+		return size, true, nil
+	}
+	if !d.queue.tryPush([]eventEnvelope{env}) {
+		return 0, false, nil
+	}
+	return size, true, nil
 }
 
 // toolFromSourceName maps the daemon's source name to the parser's Tool

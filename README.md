@@ -24,6 +24,18 @@ New on-disk files from a provider go on that source's `ExtraBasenames`
 Neura event type and ships the object verbatim; meaning (inject vs
 read, file graph) is derived server-side.
 
+Generated **memory trees** are watched as ExtraRoots / MemoryDirNames,
+not by pointing Root at the whole `~/.codex` or `~/.grok` home:
+
+| Harness | Where | What we ship |
+| --- | --- | --- |
+| Claude | `~/.claude/projects/<proj>/memory/*.md`, `~/.claude/memory/` | size, lines, sha256 |
+| Codex | `~/.codex/memories/*.md`; `memories_1.sqlite` size only | no WAL, no body |
+| Grok | `~/.grok/memory/**/*.md` | size, lines, sha256 |
+
+The markdown body is not uploaded. Session id is the synthetic `memory`
+session per tool so growth is a timeseries, not a stolen chat UUID.
+
 ## Architecture in one diagram
 
 ```

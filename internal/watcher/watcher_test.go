@@ -270,4 +270,21 @@ func TestMatchFile_JSONLAndExtraBasenames(t *testing.T) {
 	if w.matchFile("/sess/tool-results/abc.txt") {
 		t.Fatal("skipped blobs must not match")
 	}
+	if !w.matchFile("/home/a/.grok/memory/MEMORY.md") {
+		t.Fatal("grok memory markdown must match")
+	}
+	if !w.matchFile("/home/a/.claude/projects/repo/memory/debugging.md") {
+		t.Fatal("claude project memory markdown must match")
+	}
+	if w.matchFile("/home/a/.codex/memories_1.sqlite-wal") {
+		t.Fatal("sqlite WAL must not match")
+	}
+	w2, err := New(log, []string{"/tmp"}, []string{"/home/a/.codex/memories_1.sqlite"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = w2.Close() })
+	if !w2.matchFile("/home/a/.codex/memories_1.sqlite") {
+		t.Fatal("explicit memory store in Files must match")
+	}
 }

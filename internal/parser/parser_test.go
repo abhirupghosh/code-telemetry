@@ -2,6 +2,8 @@ package parser
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -324,6 +326,54 @@ func TestParseCodex_BadJSONIsLoggedNotFatal(t *testing.T) {
 	}
 	if len(errs) != 1 {
 		t.Errorf("want 1 parse error, got %d", len(errs))
+	}
+}
+
+func TestStatMemoryFile_MarkdownAndSqlite(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	md := filepath.Join(dir, "MEMORY.md")
+	if err := os.WriteFile(md, []byte("# prefs\nalways open PRs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := StatMemoryFile(ToolGrok, "memory", md, "MEMORY.md", "global", 24, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Type != EventSessionMeta || ev.ExternalSessionID != "memory" {
+		t.Fatalf("got %+v", ev)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["kind"] != "memory_file" || payload["rel"] != "MEMORY.md" {
+		t.Fatalf("payload=%v", payload)
+	}
+	if payload["store"] != "markdown" {
+		t.Fatalf("store=%v", payload["store"])
+	}
+	if payload["content"] != nil {
+		t.Fatal("must not ship memory body")
+	}
+
+	store := filepath.Join(dir, "memories_1.sqlite")
+	if err := os.WriteFile(store, []byte("not-sql"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev2, err := StatMemoryFile(ToolCodex, "memory", store, "memories_1.sqlite", "store", st.Size(), st.ModTime().UnixNano(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(ev2.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["store"] != "sqlite" {
+		t.Fatalf("sqlite store=%v", payload["store"])
 	}
 }
 

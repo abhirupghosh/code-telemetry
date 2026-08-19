@@ -29,11 +29,12 @@
 //   - It does NOT validate timestamps or rewrite payloads. Garbage in
 //     stays garbage in until server-side validation lands.
 //
-// Harness-format changes land in three places, not in the watcher:
+// Harness-format changes land in four places, not in the watcher:
 //
 //  1. sources.Source.ExtraBasenames — new on-disk sidecar file
-//  2. parseClaude / parseCodex / classifyGrokLine — new JSONL type
-//  3. Neura extractors (_from_claude / _from_codex / _from_grok)
+//  2. sources.Source.ExtraRoots / MemoryDirNames — generated memory trees
+//  3. parseClaude / parseCodex / classifyGrokLine — new JSONL type
+//  4. Neura extractors (_from_claude / _from_codex / _from_grok)
 package parser
 
 import (

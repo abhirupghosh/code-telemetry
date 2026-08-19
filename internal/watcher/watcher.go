@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"github.com/abhirupghosh/code-telemetry/internal/sources"
 )
 
 // Watcher emits debounced paths whose contents may have grown.
@@ -154,11 +156,16 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 }
 
 func (w *Watcher) matchFile(path string) bool {
+	if _, ok := w.fileSet[path]; ok {
+		return true
+	}
 	if strings.HasSuffix(path, ".jsonl") {
 		return true
 	}
-	_, ok := w.extraBasenames[filepath.Base(path)]
-	return ok
+	if _, ok := w.extraBasenames[filepath.Base(path)]; ok {
+		return true
+	}
+	return sources.IsMemoryRelPath(path)
 }
 
 func (w *Watcher) underRoot(path string) bool {

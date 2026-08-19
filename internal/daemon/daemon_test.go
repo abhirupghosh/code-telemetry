@@ -85,6 +85,34 @@ func TestBuildSources_EmptyPathSkipsThatSource(t *testing.T) {
 	}
 }
 
+func TestBuildSources_MemoryTreesAreSiblingsNotHomes(t *testing.T) {
+	cfg := &config.Config{
+		ClaudeRoot:   "/home/a/.claude/projects",
+		CodexRoot:    "/home/a/.codex/sessions",
+		GrokRoot:     "/home/a/.grok/sessions",
+		ExtraSources: config.ExtraSourcesConfig{Disabled: true},
+	}
+	srcs := buildSources(cfg)
+	if len(srcs) != 3 {
+		t.Fatalf("got %d sources", len(srcs))
+	}
+	if srcs[0].MemoryDirNames[0] != "memory" {
+		t.Fatalf("claude MemoryDirNames=%v", srcs[0].MemoryDirNames)
+	}
+	if srcs[0].ExtraRoots[0] != "/home/a/.claude/memory" {
+		t.Fatalf("claude ExtraRoots=%v", srcs[0].ExtraRoots)
+	}
+	if srcs[1].ExtraRoots[0] != "/home/a/.codex/memories" {
+		t.Fatalf("codex ExtraRoots=%v", srcs[1].ExtraRoots)
+	}
+	if srcs[1].MemoryStores[0] != "/home/a/.codex/memories_1.sqlite" {
+		t.Fatalf("codex MemoryStores=%v", srcs[1].MemoryStores)
+	}
+	if srcs[2].ExtraRoots[0] != "/home/a/.grok/memory" {
+		t.Fatalf("grok ExtraRoots=%v", srcs[2].ExtraRoots)
+	}
+}
+
 func TestBuildSources_PathOverrideRespectsCustomLocation(t *testing.T) {
 	cfg := &config.Config{
 		ClaudeRoot: "/c",
