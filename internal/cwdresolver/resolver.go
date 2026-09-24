@@ -73,6 +73,10 @@ const maxPendingUploads = 5_000
 // the cwd queue so a burst of file paths can never crowd out cwds.
 const touchQueueCapacity = 4096
 
+// maxTrackedSources bounds the per-transcript "last cwd" map ObserveFile
+// keeps. Reset wholesale when exceeded.
+const maxTrackedSources = 8192
+
 // hotCacheCapacity bounds the in-memory "seen recently" cwd set.
 const hotCacheCapacity = 10_000
 
@@ -191,6 +195,11 @@ type Resolver struct {
 	touchHot *hotCache
 	roots    *dirRootCache
 
+	// srcCwd is the last cwd seen per transcript (ObserveFile), so a
+	// relative patch path in a later chunk still resolves.
+	srcCwdMu sync.Mutex
+	srcCwd   map[string]string
+
 	// Upload batch: keyed by kind + "\x00" + root_path, newest wins.
 	pendingMu sync.Mutex
 	pending   map[string]GitContextEntry
@@ -271,6 +280,7 @@ func New(cfg Config) (*Resolver, error) {
 		touchHot:    newHotCache(hotCacheCapacity, hotCacheTTL, now),
 		roots:       newDirRootCache(dirRootCacheCapacity, hotCacheTTL, now),
 		pending:     map[string]GitContextEntry{},
+		srcCwd:      map[string]string{},
 		flushNow:    make(chan struct{}, 1),
 	}
 	return r, nil
@@ -439,13 +449,45 @@ func (r *Resolver) EnqueueTouched(path string) {
 }
 
 // Observe scans new transcript bytes for cwd values and touched file paths
-// and enqueues each. Lines are processed in order so a relative apply_patch
-// path can be resolved against the most recent cwd seen in the same chunk
-// (Codex patches are usually cwd-relative); with no cwd in the chunk a
-// relative path is skipped — it is under the session cwd, which is
-// resolved on its own.
+// and enqueues each. A relative apply_patch path is resolved against the
+// most recent cwd seen earlier in the same call; with none it is skipped.
+// Callers that feed one transcript in successive chunks should use
+// ObserveFile so that cwd carries across chunk boundaries.
 func (r *Resolver) Observe(data []byte) {
-	lastCwd := ""
+	r.observe(data, "")
+}
+
+// ObserveFile is Observe for bytes read from the transcript at source (its
+// path). The last cwd seen in each transcript is remembered across calls:
+// a Codex rollout records its cwd in session_meta / turn_context lines, and
+// the apply_patch call that edits a cwd-relative path usually arrives in a
+// later read than the line that set the cwd. Keyed per transcript, so
+// concurrent sessions never borrow each other's cwd.
+func (r *Resolver) ObserveFile(source string, data []byte) {
+	if source == "" {
+		r.observe(data, "")
+		return
+	}
+	r.srcCwdMu.Lock()
+	prev := r.srcCwd[source]
+	r.srcCwdMu.Unlock()
+	last := r.observe(data, prev)
+	if last == prev {
+		return
+	}
+	r.srcCwdMu.Lock()
+	if len(r.srcCwd) >= maxTrackedSources {
+		// Wholesale reset: the cost of forgetting is one chunk of relative
+		// patch paths per live session until its next cwd line.
+		r.srcCwd = map[string]string{}
+	}
+	r.srcCwd[source] = last
+	r.srcCwdMu.Unlock()
+}
+
+// observe processes data line by line starting from lastCwd and returns the
+// last cwd in effect at the end.
+func (r *Resolver) observe(data []byte, lastCwd string) string {
 	for len(data) > 0 {
 		line := data
 		if i := bytes.IndexByte(data, '\n'); i >= 0 {
@@ -474,6 +516,7 @@ func (r *Resolver) Observe(data []byte) {
 			}
 		}
 	}
+	return lastCwd
 }
 
 // Flush forces a state write and a best-effort upload of pending
@@ -782,15 +825,19 @@ func (r *Resolver) sampleFileForCwd(path string, size int64, sampleBytes int64) 
 	}
 	defer f.Close()
 
+	// The tail inherits the head's cwd (same session). Kept local rather
+	// than via ObserveFile so a sample of old bytes never overwrites the
+	// live tailer's per-transcript cwd.
+	lastCwd := ""
 	head := make([]byte, minInt64(sampleBytes, size))
 	if n, err := io.ReadFull(f, head); err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
-		r.Observe(head[:n])
+		lastCwd = r.observe(head[:n], "")
 	}
 	if size > sampleBytes*2 {
 		tail := make([]byte, sampleBytes)
 		if _, err := f.Seek(size-int64(sampleBytes), io.SeekStart); err == nil {
 			if n, err := io.ReadFull(f, tail); err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
-				r.Observe(tail[:n])
+				r.observe(tail[:n], lastCwd)
 			}
 		}
 	}

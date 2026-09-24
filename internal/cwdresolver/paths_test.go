@@ -479,3 +479,57 @@ func TestResolveTouched_SkipsAutomountPrefixes(t *testing.T) {
 		t.Errorf("automount path must leave no trace")
 	}
 }
+
+// TestObserveFile_CwdCarriesAcrossChunks: the tailer hands a transcript to
+// the resolver in successive reads. A Codex session launched in $HOME
+// records its cwd once, and the apply_patch with a cwd-relative path lands
+// in a later read — it must still resolve against that cwd.
+func TestObserveFile_CwdCarriesAcrossChunks(t *testing.T) {
+	r := newTestResolver(t, nil, fakeGit{})
+	a := "/home/u/.codex/sessions/rollout-a.jsonl"
+	r.ObserveFile(a, []byte(`{"type":"session_meta","payload":{"cwd":"/home/u"}}`+"\n"))
+	r.ObserveFile(a, []byte(`{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: code/app/main.go\n*** End Patch"}}`+"\n"))
+	if got := drainTouch(r); !reflect.DeepEqual(got, []string{"/home/u/code/app/main.go"}) {
+		t.Fatalf("touched = %q, want the relative path joined onto the earlier cwd", got)
+	}
+}
+
+// TestObserveFile_SessionsDoNotShareCwd: two transcripts interleave; each
+// relative path resolves against its own session's cwd, and a transcript
+// that never recorded a cwd resolves nothing.
+func TestObserveFile_SessionsDoNotShareCwd(t *testing.T) {
+	r := newTestResolver(t, nil, fakeGit{})
+	patch := func(p string) []byte {
+		return []byte(`{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: ` + p + `\n*** End Patch"}}` + "\n")
+	}
+	r.ObserveFile("a.jsonl", []byte(`{"type":"turn_context","payload":{"cwd":"/home/u/code/api"}}`+"\n"))
+	r.ObserveFile("b.jsonl", []byte(`{"type":"turn_context","payload":{"cwd":"/home/u/code/web"}}`+"\n"))
+	r.ObserveFile("a.jsonl", patch("x.go"))
+	r.ObserveFile("b.jsonl", patch("y.ts"))
+	r.ObserveFile("c.jsonl", patch("z.py"))
+	want := []string{"/home/u/code/api/x.go", "/home/u/code/web/y.ts"}
+	if got := drainTouch(r); !reflect.DeepEqual(got, want) {
+		t.Fatalf("touched = %q, want %q", got, want)
+	}
+	// Plain Observe keeps its per-call scope: no cwd leaks in from files.
+	r.Observe(patch("w.go"))
+	if got := drainTouch(r); len(got) != 0 {
+		t.Fatalf("Observe borrowed a transcript's cwd: %q", got)
+	}
+}
+
+// TestObserveFile_SourceMapBounded: the per-transcript map resets instead
+// of growing past maxTrackedSources.
+func TestObserveFile_SourceMapBounded(t *testing.T) {
+	r := newTestResolver(t, nil, fakeGit{})
+	for i := 0; i < maxTrackedSources+10; i++ {
+		r.ObserveFile(filepath.Join("/t", strings.Repeat("x", i%7), string(rune('a'+i%26)), time.Duration(i).String()),
+			[]byte(`{"cwd":"/home/u/code/api"}`+"\n"))
+	}
+	r.srcCwdMu.Lock()
+	n := len(r.srcCwd)
+	r.srcCwdMu.Unlock()
+	if n > maxTrackedSources {
+		t.Fatalf("srcCwd holds %d entries, cap %d", n, maxTrackedSources)
+	}
+}

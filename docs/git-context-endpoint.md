@@ -15,7 +15,8 @@ their git context while they still exist on disk:
   call read or edited: Claude `Read`/`Edit`/`Write`/`MultiEdit` (`file_path`),
   `NotebookEdit` (`notebook_path`), `toolUseResult.filePath`; Codex
   `apply_patch` headers (`*** Add/Update/Delete File:`, `*** Move to:`;
-  relative paths are joined onto the last cwd seen in the same chunk); Grok
+  relative paths are joined onto the last cwd seen earlier in the same
+  transcript, across reads); Grok
   `file_path` / `absolute_path` / `locations[].path` and hunk sidecars.
   Patch headers are only read from tool-call lines (`custom_tool_call`,
   `function_call`, `local_shell_call` mentioning `apply_patch`), never from

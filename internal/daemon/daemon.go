@@ -689,7 +689,7 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 	// while their dirs are still likely to exist on disk. The resolver
 	// batches the resolved git contexts to /api/telemetry/git-context.
 	if d.resolver != nil {
-		d.resolver.Observe(buf)
+		d.resolver.ObserveFile(path, buf)
 	}
 
 	tool, ok := toolFromSourceName(src.Name)
