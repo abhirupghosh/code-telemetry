@@ -135,8 +135,8 @@ else
   cwd_enabled_default="true"
   if prompt_yes_no "Enable cwd-resolver?" "y"; then cwd_enabled="true"; else cwd_enabled="false"; fi
   # cwd_resolver.upload_enabled gates POST /api/telemetry/git-context only.
-  # Default ON: an older backend answers 404 and the daemon falls back to
-  # local-only for that process, so there is no harm in enabling it early.
+  # Default ON: an older backend answers 404 and the daemon pauses upload
+  # with back-off (backlog kept), so there is no harm in enabling it early.
   if prompt_yes_no "Upload repo (git) context to Neura?" "y"; then
     upload_enabled="true"
   else

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"time"
 )
 
 // stateFile is the on-disk JSON map: cwd_hash → CwdContextEntry. We key
@@ -64,6 +65,27 @@ func (s *stateFile) delete(hash string) {
 		s.version++
 	}
 	s.mu.Unlock()
+}
+
+// markUploaded flags the given entries as acknowledged by the server,
+// provided they were captured no later than sentAt (the captured_at of the
+// context that was sent, whole seconds). An entry re-resolved after that
+// send stays un-acknowledged: its newer context still has to go out.
+func (s *stateFile) markUploaded(hashes []string, sentAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range hashes {
+		e, ok := s.data[h]
+		if !ok || e.Uploaded {
+			continue
+		}
+		if e.CapturedAt.UTC().Truncate(time.Second).After(sentAt) {
+			continue
+		}
+		e.Uploaded = true
+		s.data[h] = e
+		s.version++
+	}
 }
 
 func (s *stateFile) snapshot() []CwdContextEntry {

@@ -293,33 +293,170 @@ func gitRepoAnswers(root string) fakeGit {
 	}}
 }
 
-func TestFlushUploads_404DisablesForProcessLifetime(t *testing.T) {
+func TestFlushUploads_404PausesWithBackoffAndKeepsBacklog(t *testing.T) {
 	allowTempDirs(t)
 	up := &fakeUploader{err: EndpointNotFoundError{URL: "x"}}
 	dir := t.TempDir()
 	mkGitDir(t, dir)
 	r := newTestResolver(t, up, gitRepoAnswers(dir))
+	now := time.Unix(1_700_000_000, 0).UTC()
+	r.nowFn = func() time.Time { return now }
+
 	r.resolveAndShip(context.Background(), dir)
 	if err := r.flushUploads(context.Background()); err != nil {
 		t.Fatalf("404 should be absorbed, got %v", err)
 	}
 	if r.uploadEnabled() {
-		t.Errorf("expected upload disabled after 404")
+		t.Errorf("expected upload paused after 404")
 	}
-	if r.pendingCount() != 0 {
-		t.Errorf("backlog should be discarded after 404")
+	if r.pendingCount() != 1 {
+		t.Errorf("backlog must be kept across a 404, pending=%d", r.pendingCount())
+	}
+	calls := func() int { return len(up.batchSizes()) }
+
+	// Inside the pause: no POST at all, and new contexts still queue.
+	now = now.Add(59 * time.Minute)
+	if err := r.flushUploads(context.Background()); err != nil || calls() != 1 {
+		t.Fatalf("POSTed during pause: calls=%d err=%v", calls(), err)
 	}
 
-	// Subsequent resolves should not reach the uploader anymore.
+	// After an hour it re-probes; a second 404 doubles the pause.
+	now = now.Add(2 * time.Minute)
+	if err := r.flushUploads(context.Background()); err != nil || calls() != 2 {
+		t.Fatalf("expected re-probe after 1h: calls=%d err=%v", calls(), err)
+	}
+	now = now.Add(61 * time.Minute)
+	if err := r.flushUploads(context.Background()); err != nil || calls() != 2 {
+		t.Fatalf("second pause should be 2h: calls=%d", calls())
+	}
+
+	// Backend deployed: the kept backlog goes out and is acknowledged.
 	up.mu.Lock()
-	up.entries, up.batches = nil, nil
+	up.err = nil
 	up.mu.Unlock()
+	now = now.Add(60 * time.Minute)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls() != 3 || r.pendingCount() != 0 || !r.uploadEnabled() {
+		t.Fatalf("calls=%d pending=%d enabled=%v, want 3/0/true", calls(), r.pendingCount(), r.uploadEnabled())
+	}
+	if e, _ := r.state.get(r.cwdHash(dir)); !e.Uploaded {
+		t.Errorf("acknowledged context not marked Uploaded in state")
+	}
+}
+
+func TestUploadPause_CappedAtMax(t *testing.T) {
+	r := newTestResolver(t, &fakeUploader{}, fakeGit{})
+	var d time.Duration
+	for i := 0; i < 20; i++ {
+		d = r.pauseUpload()
+	}
+	if d != uploadPauseMax {
+		t.Fatalf("pause = %v, want cap %v", d, uploadPauseMax)
+	}
+}
+
+// TestUpload_UnackedContextSurvivesRestart: the upload failed (404 here; a
+// crash or plain restart is the same), the daemon restarts inside the TTL,
+// and the directory has been deleted meanwhile. The context resolved while
+// it existed must still be delivered — from state, with no git probe — and
+// exactly once.
+func TestUpload_UnackedContextSurvivesRestart(t *testing.T) {
+	allowTempDirs(t)
+	stateDir := t.TempDir()
+	statePath := filepath.Join(stateDir, "cwd-context.json")
+	now := time.Unix(1_700_000_000, 0).UTC()
+	newAt := func(up ContextUploader, g gitRunner) *Resolver {
+		r, err := New(Config{
+			StatePath: statePath, TTL: 6 * time.Hour, Hostname: "laptop",
+			UploadEnabled: true, Uploader: up, Logger: quietLogger(),
+			gitRunner: g, nowFn: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	repo := filepath.Join(t.TempDir(), "worktree-tmp")
+	mkGitDir(t, repo)
+	file := filepath.Join(repo, "src", "a.go")
+	mkfile(t, file)
+
+	up1 := &fakeUploader{err: EndpointNotFoundError{URL: "x"}}
+	r1 := newAt(up1, gitRepoAnswers(repo))
+	r1.resolveAndShip(context.Background(), repo)
+	r1.resolveTouched(context.Background(), file)
+	if err := r1.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(repo); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(10 * time.Minute) // still fresh: backfill would not re-resolve
+	up2 := &fakeUploader{}
+	g2 := &countingGit{}
+	r2 := newAt(up2, g2)
+	if err := r2.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := up2.seen()
+	if len(got) != 2 {
+		t.Fatalf("after restart uploaded %d entries, want 2 (cwd + touched_path): %+v", len(got), got)
+	}
+	for _, e := range got {
+		if e.RootPath != repo {
+			t.Errorf("root = %q, want %q", e.RootPath, repo)
+		}
+	}
+	if len(g2.probes()) != 0 {
+		t.Errorf("re-queue must not run git, ran %v", g2.probes())
+	}
+
+	up3 := &fakeUploader{}
+	r3 := newAt(up3, &countingGit{})
+	if err := r3.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(up3.seen()); n != 0 {
+		t.Errorf("acknowledged contexts re-sent after second restart: %d", n)
+	}
+}
+
+// TestUpload_PermanentRejectNotResentOnRestart: a batch the server rejected
+// as invalid is not retried forever across restarts.
+func TestUpload_PermanentRejectNotResentOnRestart(t *testing.T) {
+	allowTempDirs(t)
+	up := &fakeUploader{err: PermanentUploadError{Status: 422, Body: "nope"}}
+	dir := t.TempDir()
+	mkGitDir(t, dir)
+	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
 	if err := r.flushUploads(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if seen := up.seen(); len(seen) != 0 {
-		t.Errorf("expected no more uploads, got %d", len(seen))
+	if e, _ := r.state.get(r.cwdHash(dir)); !e.Uploaded {
+		t.Errorf("permanently rejected context should be marked done")
+	}
+}
+
+// TestMarkUploaded_SkipsNewerCapture: an entry re-resolved after the send
+// keeps Uploaded=false — its newer context has not gone out yet.
+func TestMarkUploaded_SkipsNewerCapture(t *testing.T) {
+	st, err := loadStateFile(filepath.Join(t.TempDir(), "s.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	st.put("old", CwdContextEntry{CapturedAt: t0})
+	st.put("new", CwdContextEntry{CapturedAt: t0.Add(time.Minute)})
+	st.markUploaded([]string{"old", "new", "missing"}, t0)
+	if e, _ := st.get("old"); !e.Uploaded {
+		t.Errorf("old entry not marked")
+	}
+	if e, _ := st.get("new"); e.Uploaded {
+		t.Errorf("newer entry marked uploaded")
 	}
 }
 
@@ -373,7 +510,7 @@ func TestFlushUploads_BatchSizeCap(t *testing.T) {
 		r.queueUpload(GitContextEntry{
 			RootPath: fmt.Sprintf("/home/u/code/repo-%04d", i),
 			Kind:     KindTouchedPath,
-		})
+		}, "")
 	}
 	// A full batch wakes the upload loop without waiting for the ticker.
 	select {
@@ -401,9 +538,9 @@ func TestFlushUploads_BatchSizeCap(t *testing.T) {
 func TestQueueUpload_DedupesByKindAndRoot(t *testing.T) {
 	up := &fakeUploader{}
 	r := newTestResolver(t, up, fakeGit{})
-	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "a"})
-	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "b"})
-	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindTouchedPath, Commit: "b"})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "a"}, "")
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "b"}, "")
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindTouchedPath, Commit: "b"}, "")
 	if err := r.flushUploads(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +557,7 @@ func TestQueueUpload_DedupesByKindAndRoot(t *testing.T) {
 
 func TestQueueUpload_NoopWhenUploadDisabled(t *testing.T) {
 	r := newTestResolver(t, nil, fakeGit{})
-	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd}, "")
 	if r.pendingCount() != 0 {
 		t.Errorf("local-only resolver must not buffer uploads")
 	}

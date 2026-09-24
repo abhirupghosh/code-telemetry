@@ -64,6 +64,19 @@ const (
 // answers 413 {"error":"too_many_entries"} above it.
 const MaxGitContextBatch = 500
 
+// uploadPauseMin / uploadPauseMax bound the pause after a 404 from the
+// git-context endpoint (old backend, or the route not deployed yet). The
+// pause doubles on each consecutive 404 and resets on success.
+const (
+	uploadPauseMin = time.Hour
+	uploadPauseMax = 24 * time.Hour
+)
+
+// maxSourcesPerSlot caps how many state entries one pending upload slot
+// remembers to mark Uploaded (many cwds can share one repo root). Keys past
+// the cap are simply re-queued, and merged again, on the next start.
+const maxSourcesPerSlot = 256
+
 // maxPendingUploads bounds the in-memory upload backlog (one slot per
 // kind+root, so this is "distinct repos", not "files touched"). Entries past
 // the cap are dropped; the TTL re-resolution re-ships them later.
@@ -109,6 +122,12 @@ type CwdContextEntry struct {
 	// ObservedPath is the file path that triggered a touched_path
 	// resolution. For cwd entries it is the cwd.
 	ObservedPath string `json:"observed_path,omitempty"`
+	// Uploaded is set once the server acknowledged this context (or
+	// permanently rejected it). A resolved git context that is not yet
+	// Uploaded is re-queued from state on the next start, so an upload lost
+	// to a 404, a crash, or a restart is still delivered — even after the
+	// directory itself is gone.
+	Uploaded bool `json:"uploaded,omitempty"`
 }
 
 // GitContextEntry is one element of the POST /api/telemetry/git-context
@@ -131,7 +150,7 @@ type GitContextEntry struct {
 // Neura. The concrete uploader.Client satisfies this interface implicitly.
 //
 // Errors are classified by type: EndpointNotFoundError (404, old backend)
-// disables upload for the process lifetime; PermanentUploadError drops the
+// pauses upload with backoff (backlog kept); PermanentUploadError drops the
 // batch; anything else keeps the batch for the next interval.
 type ContextUploader interface {
 	UploadGitContext(ctx context.Context, deviceID, hostname string, entries []GitContextEntry) error
@@ -176,17 +195,20 @@ type Config struct {
 // Resolver dedupes incoming cwds, resolves them against git, persists the
 // result, and ships it to the configured uploader.
 type Resolver struct {
-	cfg         Config
-	log         *slog.Logger
-	state       *stateFile
-	hot         *hotCache
-	cwdRegex    *regexp.Regexp
-	uploadOK    bool // atomically degrades to false on 404
-	uploadOKMu  sync.RWMutex
-	queueCh     chan string
-	gitRunner   gitRunner
-	nowFn       func() time.Time
-	uploaderRef ContextUploader
+	cfg      Config
+	log      *slog.Logger
+	state    *stateFile
+	hot      *hotCache
+	cwdRegex *regexp.Regexp
+	// pauseMu guards the 404 back-off: while now < pausedUntil nothing is
+	// POSTed, but entries keep queueing (bounded by maxPendingUploads).
+	pauseMu      sync.Mutex
+	pausedUntil  time.Time
+	pauseBackoff time.Duration
+	queueCh      chan string
+	gitRunner    gitRunner
+	nowFn        func() time.Time
+	uploaderRef  ContextUploader
 
 	// Touched-path pipeline: its own dedupe cache and queue so file paths
 	// never evict or crowd out cwds, plus the stat-only dir → repo-root
@@ -201,8 +223,11 @@ type Resolver struct {
 	srcCwd   map[string]string
 
 	// Upload batch: keyed by kind + "\x00" + root_path, newest wins.
-	pendingMu sync.Mutex
-	pending   map[string]GitContextEntry
+	// pendingSrc lists, per slot, the state keys whose context the slot
+	// carries, so a successful POST can mark them Uploaded.
+	pendingMu  sync.Mutex
+	pending    map[string]GitContextEntry
+	pendingSrc map[string][]string
 	// uploadMu serialises flushUploads (ticker vs. Flush on shutdown).
 	uploadMu sync.Mutex
 	// flushNow is signalled (non-blocking) when a full batch accumulates.
@@ -270,7 +295,6 @@ func New(cfg Config) (*Resolver, error) {
 		state:       st,
 		hot:         newHotCache(hotCacheCapacity, hotCacheTTL, now),
 		cwdRegex:    regexp.MustCompile(`"cwd"\s*:\s*"([^"]+)"`),
-		uploadOK:    cfg.UploadEnabled,
 		queueCh:     make(chan string, 1024),
 		gitRunner:   runner,
 		nowFn:       now,
@@ -280,10 +304,37 @@ func New(cfg Config) (*Resolver, error) {
 		touchHot:    newHotCache(hotCacheCapacity, hotCacheTTL, now),
 		roots:       newDirRootCache(dirRootCacheCapacity, hotCacheTTL, now),
 		pending:     map[string]GitContextEntry{},
+		pendingSrc:  map[string][]string{},
 		srcCwd:      map[string]string{},
 		flushNow:    make(chan struct{}, 1),
 	}
+	r.requeueUnsent()
 	return r, nil
+}
+
+// requeueUnsent puts every resolved git context in state that the server has
+// not acknowledged back into the upload backlog. No git runs: the context
+// was captured while the directory existed, and it is still the best answer
+// even if the directory has since been deleted.
+func (r *Resolver) requeueUnsent() {
+	if !r.uploadConfigured() {
+		return
+	}
+	n := 0
+	for _, e := range r.state.snapshot() {
+		if e.Uploaded || !e.IsGitRepo || e.RootPath == "" || e.ResolverVersion < ResolverVersion {
+			continue
+		}
+		kind, observed := KindCwd, e.Cwd
+		if e.Kind == KindTouchedPath {
+			kind, observed = KindTouchedPath, e.ObservedPath
+		}
+		r.queueUpload(e.toWire(kind, observed), e.CwdHash)
+		n++
+	}
+	if n > 0 {
+		r.log.Info("cwdresolver: re-queued unacknowledged git contexts from state", "entries", n)
+	}
 }
 
 // Start runs the worker and backfill loops until ctx is done. It blocks.
@@ -523,10 +574,14 @@ func (r *Resolver) observe(data []byte, lastCwd string) string {
 // git-context entries (bounded by ctx). Safe to call from any goroutine —
 // the state file has its own mutex — and crucially safe to call after
 // Start has returned (which is the shutdown path).
+//
+// Upload runs first so the Uploaded acknowledgements it records reach disk
+// in the same call; otherwise a clean shutdown would re-send everything it
+// just delivered on the next start.
 func (r *Resolver) Flush(ctx context.Context) error {
-	stateErr := r.state.flush()
 	uploadErr := r.flushUploads(ctx)
-	return errors.Join(stateErr, uploadErr)
+	stateErr := r.state.flush()
+	return errors.Join(uploadErr, stateErr)
 }
 
 func (r *Resolver) resolveAndShip(ctx context.Context, cwd string) {
@@ -541,7 +596,7 @@ func (r *Resolver) resolveAndShip(ctx context.Context, cwd string) {
 	//
 	// Contract: a cwd outside any repo is never sent.
 	if entry.IsGitRepo && entry.RootPath != "" {
-		r.queueUpload(entry.toWire(KindCwd, cwd))
+		r.queueUpload(entry.toWire(KindCwd, cwd), entry.CwdHash)
 	}
 }
 
@@ -576,7 +631,7 @@ func (r *Resolver) resolveTouched(ctx context.Context, path string) {
 	probeGit(ctx, r.gitRunner, r.cfg.GitTimeout, root, &entry)
 	r.state.put(key, entry)
 	if entry.IsGitRepo && entry.RootPath != "" {
-		r.queueUpload(entry.toWire(KindTouchedPath, path))
+		r.queueUpload(entry.toWire(KindTouchedPath, path), key)
 	}
 }
 
@@ -606,18 +661,34 @@ func (e CwdContextEntry) toWire(kind, observed string) GitContextEntry {
 
 // queueUpload adds an entry to the pending batch (newest wins per
 // kind+root) and wakes the upload loop once a full batch is waiting.
-func (r *Resolver) queueUpload(e GitContextEntry) {
-	if !r.uploadEnabled() || r.uploaderRef == nil {
+// stateKey (may be "") is the state entry to mark Uploaded once the slot is
+// acknowledged. Entries keep queueing while upload is paused after a 404.
+func (r *Resolver) queueUpload(e GitContextEntry, stateKey string) {
+	if !r.uploadConfigured() {
 		return
 	}
 	k := e.Kind + "\x00" + e.RootPath
 	r.pendingMu.Lock()
 	if _, exists := r.pending[k]; !exists && len(r.pending) >= maxPendingUploads {
 		r.pendingMu.Unlock()
+		// Still un-Uploaded in state: re-queued on the next start.
 		r.log.Debug("cwdresolver: upload backlog full, dropping", "root", e.RootPath)
 		return
 	}
 	r.pending[k] = e
+	if stateKey != "" {
+		src := r.pendingSrc[k]
+		dup := false
+		for _, have := range src {
+			if have == stateKey {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(src) < maxSourcesPerSlot {
+			r.pendingSrc[k] = append(src, stateKey)
+		}
+	}
 	n := len(r.pending)
 	r.pendingMu.Unlock()
 	if n >= MaxGitContextBatch {
@@ -639,18 +710,23 @@ func (r *Resolver) pendingCount() int {
 // MaxGitContextBatch until the backlog is empty or a request fails.
 //
 //   - success: the sent entries leave the backlog (unless a newer value for
-//     the same key arrived mid-request).
-//   - EndpointNotFoundError (404, old backend): upload is disabled for the
-//     process lifetime and the backlog is discarded.
-//   - PermanentUploadError: that batch is dropped; the rest continue.
+//     the same key arrived mid-request) and are marked Uploaded in state.
+//   - EndpointNotFoundError (404, old backend or route not deployed yet):
+//     upload pauses for uploadPauseMin, doubling per consecutive 404 up to
+//     uploadPauseMax, then re-probes. The backlog is kept.
+//   - PermanentUploadError: that batch is dropped (and marked Uploaded so a
+//     restart does not resend it); the rest continue.
 //   - anything else (5xx after the uploader's own backoff, 401/403,
 //     transport): the backlog is kept for the next interval.
 func (r *Resolver) flushUploads(ctx context.Context) error {
 	r.uploadMu.Lock()
 	defer r.uploadMu.Unlock()
 	for {
-		if !r.uploadEnabled() || r.uploaderRef == nil {
+		if !r.uploadConfigured() {
 			r.clearPending()
+			return nil
+		}
+		if r.uploadPaused() {
 			return nil
 		}
 		keys, batch := r.nextBatch()
@@ -663,14 +739,15 @@ func (r *Resolver) flushUploads(ctx context.Context) error {
 		}
 		err := r.uploaderRef.UploadGitContext(ctx, deviceID, r.cfg.Hostname, batch)
 		if err == nil {
+			r.resetUploadPause()
 			r.removeSent(keys, batch)
 			continue
 		}
 		var notFound endpointNotFoundError
 		if errors.As(err, &notFound) {
-			r.log.Warn("cwdresolver: git-context endpoint missing, degrading to local-only", "url", notFound.URL)
-			r.disableUpload()
-			r.clearPending()
+			d := r.pauseUpload()
+			r.log.Warn("cwdresolver: git-context endpoint missing, pausing upload (backlog kept)",
+				"url", notFound.URL, "retry_in", d.String(), "pending", r.pendingCount())
 			return nil
 		}
 		var permanent permanentUploadError
@@ -706,19 +783,35 @@ func (r *Resolver) nextBatch() ([]string, []GitContextEntry) {
 	return keys, batch
 }
 
+// removeSent drops acknowledged slots from the backlog and marks the state
+// entries they carried Uploaded. A slot whose value changed mid-request is
+// kept (the newer value still has to go out).
 func (r *Resolver) removeSent(keys []string, sent []GitContextEntry) {
+	type ack struct {
+		src []string
+		at  time.Time
+	}
+	var acks []ack
 	r.pendingMu.Lock()
-	defer r.pendingMu.Unlock()
 	for i, k := range keys {
 		if cur, ok := r.pending[k]; ok && cur == sent[i] {
 			delete(r.pending, k)
+			if src := r.pendingSrc[k]; len(src) > 0 {
+				acks = append(acks, ack{src: src, at: sent[i].CapturedAt})
+			}
+			delete(r.pendingSrc, k)
 		}
+	}
+	r.pendingMu.Unlock()
+	for _, a := range acks {
+		r.state.markUploaded(a.src, a.at)
 	}
 }
 
 func (r *Resolver) clearPending() {
 	r.pendingMu.Lock()
 	r.pending = map[string]GitContextEntry{}
+	r.pendingSrc = map[string][]string{}
 	r.pendingMu.Unlock()
 }
 
@@ -855,22 +948,50 @@ func (r *Resolver) touchedHash(root string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (r *Resolver) uploadEnabled() bool {
-	r.uploadOKMu.RLock()
-	defer r.uploadOKMu.RUnlock()
-	return r.uploadOK
+// uploadConfigured reports whether upload is on in config and an uploader
+// is wired. It never changes over the process lifetime.
+func (r *Resolver) uploadConfigured() bool {
+	return r.cfg.UploadEnabled && r.uploaderRef != nil
 }
 
-func (r *Resolver) disableUpload() {
-	r.uploadOKMu.Lock()
-	r.uploadOK = false
-	r.uploadOKMu.Unlock()
+// uploadEnabled reports whether a POST would be attempted right now.
+func (r *Resolver) uploadEnabled() bool {
+	return r.uploadConfigured() && !r.uploadPaused()
+}
+
+func (r *Resolver) uploadPaused() bool {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	return r.nowFn().Before(r.pausedUntil)
+}
+
+// pauseUpload starts (or doubles) the 404 back-off and returns its length.
+func (r *Resolver) pauseUpload() time.Duration {
+	r.pauseMu.Lock()
+	defer r.pauseMu.Unlock()
+	d := r.pauseBackoff * 2
+	if d < uploadPauseMin {
+		d = uploadPauseMin
+	}
+	if d > uploadPauseMax {
+		d = uploadPauseMax
+	}
+	r.pauseBackoff = d
+	r.pausedUntil = r.nowFn().Add(d)
+	return d
+}
+
+func (r *Resolver) resetUploadPause() {
+	r.pauseMu.Lock()
+	r.pauseBackoff = 0
+	r.pausedUntil = time.Time{}
+	r.pauseMu.Unlock()
 }
 
 // --- Error sentinels used by the uploader to signal the resolver's policy.
 
-// EndpointNotFoundError is what uploaders return for a 404 on the cwd
-// endpoint. Resolver degrades to local-only on receipt.
+// EndpointNotFoundError is what uploaders return for a 404 on the
+// git-context endpoint. The resolver pauses upload with back-off on receipt.
 type EndpointNotFoundError struct{ URL string }
 
 func (e EndpointNotFoundError) Error() string {

@@ -225,10 +225,11 @@ id. The server should dedupe by `(session_id, offset_start, offset_end)`,
 not by path hash.
 
 **git-context uploads are 404'ing.**
-The backend predates the endpoint: the resolver downgrades to
-local-only mode the first time it sees a 404 from
-`/api/telemetry/git-context`. Restart the daemon once the backend
-lands; state written before the restart is re-sent.
+The backend predates the endpoint (or the route is not deployed yet). On a
+404 from `/api/telemetry/git-context` the resolver pauses upload for an
+hour, doubling per consecutive 404 up to 24h, and keeps its backlog. No
+restart is needed once the backend lands. Contexts the server has not
+acknowledged are also re-queued from local state on every start.
 
 **State got corrupted (won't parse on startup).**
 Delete `~/.local/state/code-telemetry/state.json` and restart. The

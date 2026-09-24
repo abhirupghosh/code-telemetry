@@ -209,8 +209,9 @@ func defaults() *Config {
 			GitTimeoutS:     5,
 			// Ships resolved git contexts to POST
 			// /api/telemetry/git-context. Safe to default on: an older
-			// backend answers 404 and the resolver disables upload for
-			// the process lifetime, falling back to local-only state.
+			// backend answers 404 and the resolver pauses upload with
+			// back-off (1h doubling to 24h), keeping the backlog, and
+			// resumes on its own once the route exists.
 			UploadEnabled: true,
 			StatePath:     filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
 		},

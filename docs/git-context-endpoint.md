@@ -88,8 +88,8 @@ Idempotent upsert keyed on `(user_id, hostname, root_path)`.
 
 | Status | Daemon behaviour |
 |---|---|
-| `2xx` | Batch removed from the in-memory backlog. |
-| `404` | Old backend: upload disabled for the process lifetime, backlog discarded. Local state keeps resolving. |
+| `2xx` | Batch removed from the in-memory backlog; its entries are marked acknowledged in local state. |
+| `404` | Old backend or route not deployed yet: upload paused for 1h, doubling per consecutive 404 up to 24h, then re-probed. Backlog kept (still capped). Local state keeps resolving. |
 | `401` / `403` | Same as `/events`: batch kept, retried next upload interval. |
 | other `4xx` | Batch dropped (logged). |
 | `429` / `5xx` | Retried with the uploader's exponential backoff; if still failing, kept for the next interval. |
@@ -97,6 +97,12 @@ Idempotent upsert keyed on `(user_id, hostname, root_path)`.
 Batches are flushed every `upload_interval_seconds`, or immediately once 500
 entries are pending. The backlog is one slot per `(kind, root_path)`, newest
 wins, capped at 5000.
+
+Delivery survives restarts: every resolved context carries an `uploaded`
+flag in local state, set on `2xx` (or on a permanent `4xx` rejection). On
+start the daemon re-queues every context from the current resolver version
+that is not flagged, with no git probe. So a context captured just before a
+404, crash or restart is still delivered, even after its directory is gone.
 
 ## Config
 
