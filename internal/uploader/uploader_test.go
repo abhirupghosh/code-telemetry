@@ -352,7 +352,7 @@ func TestUploadEventBatch_HonorsRetryAfter(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Graceful-degrade stubs (NEURA-646 / NEURA-647 endpoints not yet live)
+// UploadGitContext (contract v1) + conductor graceful-degrade stub
 // -----------------------------------------------------------------------
 
 func goldenGitContextEntry() cwdresolver.GitContextEntry {

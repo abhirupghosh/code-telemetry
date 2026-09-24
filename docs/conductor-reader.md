@@ -166,7 +166,7 @@ last-write-wins on `captured_at`.
 
 ## Graceful degrade on 404
 
-Mirrors the cwd-context endpoint policy:
+Mirrors the git-context endpoint policy (`docs/git-context-endpoint.md`):
 
 | Code | Behavior on client |
 |---|---|

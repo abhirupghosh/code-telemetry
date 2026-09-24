@@ -1,0 +1,101 @@
+# `/api/telemetry/git-context` — contract v1
+
+The code-telemetry daemon and the Neura backend both implement exactly this.
+Neither side changes it without changing both.
+
+## What the daemon sends
+
+The cwd resolver (`internal/cwdresolver`) resolves two kinds of directory to
+their git context while they still exist on disk:
+
+- `kind="cwd"` — a session's launch directory (every `"cwd":"..."` in a
+  transcript). Sent only when the cwd is inside a work tree; `root_path` is
+  the repo toplevel, not the cwd.
+- `kind="touched_path"` — the git toplevel of an absolute file path a tool
+  call read or edited: Claude `Read`/`Edit`/`Write`/`MultiEdit` (`file_path`),
+  `NotebookEdit` (`notebook_path`), `toolUseResult.filePath`; Codex
+  `apply_patch` headers (`*** Add/Update/Delete File:`, `*** Move to:`;
+  relative paths are joined onto the last cwd seen in the same chunk); Grok
+  `file_path` / `absolute_path` / `locations[].path` and hunk sidecars.
+
+A leading `file://` is stripped before resolution. `origin` userinfo
+(`https://user:token@host/...`, `git@host:...`) is stripped before the remote
+is written to local state or sent.
+
+Cost: the dir -> repo-root lookup is stat-only and cached; each repo root is
+probed with git at most once per `cwd_resolver.ttl_hours`.
+
+## Endpoint
+
+`POST /api/telemetry/git-context`
+
+- Auth: identical to `POST /api/telemetry/events` (per-user bearer).
+- Body: JSON, max 1 MiB, gzip allowed exactly like `/events` (the daemon
+  gzips bodies >= 1 KiB when it helps).
+
+```json
+{
+  "device_id": "<uuid from /api/telemetry/devices/register, may be empty>",
+  "hostname": "devbox-1",
+  "entries": [
+    {
+      "root_path": "/home/dev/code/neura-frontend",
+      "observed_path": "/home/dev/code/neura-frontend/app/page.tsx",
+      "kind": "touched_path",
+      "remote_url": "https://github.com/abhirupghosh/neura-frontend.git",
+      "branch": "main",
+      "commit": "0123abcd...",
+      "is_worktree": false,
+      "main_repo_path": "",
+      "captured_at": "2026-09-24T12:00:00Z",
+      "resolver_version": 2
+    }
+  ]
+}
+```
+
+- `entries`: 1..500 items. More -> `413 {"error":"too_many_entries"}`. The
+  daemon never sends more than 500.
+- `root_path`: absolute path of the git toplevel. When the observed path sits
+  under a symlink (`~/code -> /data/code`), the daemon reports the toplevel in
+  the observed (logical) namespace so it prefixes the session cwd.
+- `observed_path`: the cwd or file that triggered resolution. Informational.
+- `is_worktree` / `main_repo_path`: from `git rev-parse --git-common-dir`;
+  `main_repo_path` is the main checkout's toplevel when `is_worktree`.
+- `captured_at`: RFC 3339, UTC, whole seconds.
+- `resolver_version`: `2` for this release. State written by an older
+  version is re-resolved (and re-sent) once after upgrade.
+
+All fields are always present (empty string / `false` when unknown).
+
+## Response
+
+`200 {"accepted": <int>, "unchanged": <int>, "rejected": <int>}`
+
+Idempotent upsert keyed on `(user_id, hostname, root_path)`.
+
+## Client behaviour by status
+
+| Status | Daemon behaviour |
+|---|---|
+| `2xx` | Batch removed from the in-memory backlog. |
+| `404` | Old backend: upload disabled for the process lifetime, backlog discarded. Local state keeps resolving. |
+| `401` / `403` | Same as `/events`: batch kept, retried next upload interval. |
+| other `4xx` | Batch dropped (logged). |
+| `429` / `5xx` | Retried with the uploader's exponential backoff; if still failing, kept for the next interval. |
+
+Batches are flushed every `upload_interval_seconds`, or immediately once 500
+entries are pending. The backlog is one slot per `(kind, root_path)`, newest
+wins, capped at 5000.
+
+## Config
+
+`cwd_resolver.upload_enabled` (default `true`; env
+`CWD_RESOLVER_UPLOAD_ENABLED`) gates the POST. `false` keeps resolving into
+`~/.local/state/code-telemetry/cwd-context.json` without sending.
+
+## systemd
+
+The shipped unit binds `%h` read-only so git can see clones anywhere under
+`$HOME`; without it every path resolves to "does not exist". See the comment
+in `deploy/systemd/code-telemetry.service`.
