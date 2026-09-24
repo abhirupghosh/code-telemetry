@@ -192,6 +192,8 @@ the daemon env.
 | `state_path`                         | `~/.local/state/code-telemetry/state.json`   | Atomic-write offset store.                                  |
 | `upload_interval_seconds`            | `5`                                          | Flush ticker cadence.                                       |
 | `max_batch_bytes`                    | `4194304` (4 MiB)                            | Hard upper bound per POST.                                  |
+| `max_buffered_bytes`                 | `67108864` (64 MiB)                          | In-memory backlog ceiling. Must stay well under the unit's `MemoryHigh=`. |
+| `max_buffered_events`                | `100000`                                     | Backlog ceiling by event count (secondary guard).           |
 | `http_timeout_seconds`               | `30`                                         | Per-request timeout.                                        |
 | `snapshot_interval_seconds`          | `86400`                                      | SQL tailer cadence.                                         |
 | `cwd_resolver.enabled`               | `true`                                       | Or `CWD_RESOLVER_ENABLED`.                                  |

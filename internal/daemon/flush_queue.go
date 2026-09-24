@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/parser"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
 	"github.com/abhirupghosh/code-telemetry/internal/uploader"
@@ -91,6 +93,12 @@ type flushQueueConfig struct {
 	// overhead). Hitting this triggers an immediate flush.
 	MaxBatchBytes int
 
+	// StallAfter is how long the queue may go without a successful
+	// upload, WHILE events are buffered, before health.json flips from
+	// "ok" to "stalled". Zero disables the check. The daemon derives it
+	// as queueStallFlushMultiplier x config.UploadInterval.
+	StallAfter time.Duration
+
 	// MaxBufferedEvents caps the in-memory backlog by count. Enforced
 	// atomically per Push: if the incoming batch does not fit entirely
 	// under the cap, the ENTIRE batch is dropped (no partial appends).
@@ -100,17 +108,22 @@ type flushQueueConfig struct {
 	// delivery. See Push's docstring for why per-Push atomicity is
 	// required (shipRange stamps one EndOffset across the whole batch,
 	// so dropping a subset while shipping the rest would advance state
-	// past the dropped bytes and lose them). Defaults to 200_000
-	// (~6 hours of catchup at the observed steady-state ingest rate,
-	// well below any laptop RAM ceiling even with multi-MiB payloads).
+	// past the dropped bytes and lose them). Defaults to
+	// config.DefaultMaxBufferedEvents; operators override it with
+	// config.json's "max_buffered_events".
 	MaxBufferedEvents int
 
 	// MaxBufferedBytes caps the in-memory backlog in bytes (sum of
 	// payload sizes plus envelope overhead). Same all-or-nothing
-	// per-Push semantics as MaxBufferedEvents. Defaults to 256 MiB —
-	// chosen to survive a multi-hour Neura outage on a laptop with
-	// 8+ GiB RAM while still leaving plenty of headroom for everything
-	// else the daemon does (cwd resolver state, conductor reader, etc.).
+	// per-Push semantics as MaxBufferedEvents. Defaults to
+	// config.DefaultMaxBufferedBytes; operators override it with
+	// config.json's "max_buffered_bytes".
+	//
+	// This cap is the daemon's backpressure threshold and it MUST stay
+	// below the unit's MemoryHigh= (see the sizing comment on
+	// config.DefaultMaxBufferedBytes). If it sits above the cgroup
+	// ceiling the kernel throttles the process before the shed path ever
+	// runs, and the daemon wedges silently instead of degrading.
 	MaxBufferedBytes int
 
 	// MinFlushInterval spaces successful uploads so two hosts sharing
@@ -159,12 +172,26 @@ type flushQueue struct {
 	// callers can wait for the drain to wind down on shutdown.
 	drainDone chan struct{}
 
-	// lastFlushOK is the last successful UploadEventBatch time.
-	// Used to pace catchup under Neura's 100 req/min write limiter.
+	// lastFlushOK is the last successful UploadEventBatch time. Used to
+	// pace catchup under Neura's 100 req/min write limiter and to decide
+	// whether the queue has stalled. lastErr is the most recent upload
+	// error (nil after a success). shipped / flushFails are cumulative
+	// counters surfaced in health.json.
+	//
+	// All four are guarded by mu: drainOnce runs both from the Run
+	// goroutine and from a caller's Flush, so unsynchronised access here
+	// is a genuine data race, not just a formality.
 	lastFlushOK time.Time
+	lastErr     error
 	shipped     uint64
 	flushFails  uint64
-	healthPath  string
+
+	// startedAt anchors the stall clock before the first successful
+	// flush. Without it a daemon that has never shipped anything would
+	// measure "time since the zero Time" and report stalled immediately.
+	startedAt time.Time
+
+	healthPath string
 }
 
 const (
@@ -184,14 +211,25 @@ const (
 	// shipRange default.
 	queueDefaultMaxBatchBytes = 4 * 1024 * 1024
 
-	// queueDefaultMaxBufferedEvents bounds the in-memory backlog by
-	// count. See MaxBufferedEvents docs on flushQueueConfig.
-	queueDefaultMaxBufferedEvents = 200_000
+	// queueDefaultMaxBufferedEvents / queueDefaultMaxBufferedBytes bound
+	// the in-memory backlog when the daemon config doesn't pin them.
+	// Defined in terms of the config package's exported defaults so the
+	// two can never drift — the sizing rationale (and its relationship
+	// to the unit's MemoryHigh=) lives there.
+	queueDefaultMaxBufferedEvents = config.DefaultMaxBufferedEvents
+	queueDefaultMaxBufferedBytes  = config.DefaultMaxBufferedBytes
 
-	// queueDefaultMaxBufferedBytes bounds the in-memory backlog by
-	// total payload bytes. See MaxBufferedBytes docs on
-	// flushQueueConfig.
-	queueDefaultMaxBufferedBytes = 256 * 1024 * 1024
+	// queueStallFlushMultiplier is the N in "no successful flush for
+	// N x upload_interval while events are buffered means stalled".
+	// 12 x the 5s default = a one-minute grace window: long enough to
+	// ride out a retry storm or a slow batch, short enough that an
+	// operator polling health.json sees a wedge within a minute instead
+	// of the 19 days it took on devbox-1.
+	queueStallFlushMultiplier = 12
+
+	// queueDefaultStallAfter is the fallback stall window when the
+	// caller passes no StallAfter and no usable upload interval.
+	queueDefaultStallAfter = 60 * time.Second
 
 	// envelopeOverhead is the rough per-event JSON envelope tax used
 	// for byte-budget accounting (key names, quoting, the
@@ -227,6 +265,9 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 	if cfg.PushWaitPoll <= 0 {
 		cfg.PushWaitPoll = 100 * time.Millisecond
 	}
+	if cfg.StallAfter < 0 {
+		cfg.StallAfter = 0
+	}
 	if deviceID == nil {
 		deviceID = func() string { return "" }
 	}
@@ -238,6 +279,7 @@ func newFlushQueue(cfg flushQueueConfig, sink batchSink, store stateStore, devic
 		log:        log,
 		trigger:    make(chan struct{}, 1),
 		drainDone:  make(chan struct{}),
+		startedAt:  time.Now(),
 		healthPath: cfg.HealthPath,
 	}
 }
@@ -407,6 +449,13 @@ func (q *flushQueue) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			_ = q.drainOnce(ctx)
+			// Heartbeat: refresh health.json even when the buffer was
+			// empty (drainOnce returns early without writing in that
+			// case) and even when the last attempt failed. This is what
+			// makes a stall observable — a frozen updated_at means the
+			// drain loop itself is gone, and a "stalled" status means
+			// the loop is alive but nothing is getting through.
+			q.writeHealth()
 		case <-q.trigger:
 			_ = q.drainOnce(ctx)
 		}
@@ -508,7 +557,10 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		}
 	}
 
-	if wait := q.cfg.MinFlushInterval - time.Since(q.lastFlushOK); wait > 0 && !q.lastFlushOK.IsZero() {
+	q.mu.Lock()
+	lastOK := q.lastFlushOK
+	q.mu.Unlock()
+	if wait := q.cfg.MinFlushInterval - time.Since(lastOK); wait > 0 && !lastOK.IsZero() {
 		select {
 		case <-ctx.Done():
 			q.mu.Lock()
@@ -530,9 +582,10 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		q.mu.Lock()
 		q.buf = append(batch, q.buf...)
 		q.bytes += bytes
-		q.mu.Unlock()
 		q.flushFails++
-		q.writeHealth(false, err)
+		q.lastErr = err
+		q.mu.Unlock()
+		q.writeHealth()
 		if q.log != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			q.log.Warn("flush queue ship failed; events stay buffered for retry",
 				"err", err, "batch_size", len(batch))
@@ -587,9 +640,12 @@ func (q *flushQueue) drainOnce(ctx context.Context) error {
 		})
 	}
 
+	q.mu.Lock()
 	q.lastFlushOK = now
+	q.lastErr = nil
 	q.shipped += uint64(len(batch))
-	q.writeHealth(true, nil)
+	q.mu.Unlock()
+	q.writeHealth()
 	if q.log != nil {
 		q.log.Info("event batch shipped",
 			"accepted", resp.Accepted, "deduped", resp.Deduped,
@@ -605,33 +661,84 @@ func (q *flushQueue) buffered() int {
 	return len(q.buf)
 }
 
-func (q *flushQueue) writeHealth(ok bool, err error) {
+// writeHealth snapshots the queue into health.json. It is called after
+// every drain attempt AND on every drain-loop tick, so the file's
+// updated_at doubles as a liveness heartbeat: if it stops advancing, the
+// drain goroutine itself is wedged (the devbox-1 failure mode —
+// health.json frozen for 19 days while status still read "ok").
+//
+// Status is one of:
+//
+//	ok        — nothing buffered, or a flush succeeded recently
+//	degraded  — the last upload attempt returned an error
+//	stalled   — events are buffered and nothing has shipped for longer
+//	            than cfg.StallAfter. This outranks "degraded" because it
+//	            is the state that needs an operator: a queue that keeps
+//	            failing fast is visible in flush_failures, but a queue
+//	            that simply stopped draining (throttled cgroup, wedged
+//	            goroutine, dead network with no error surfacing) leaves
+//	            flush_failures at 0 and looks healthy.
+func (q *flushQueue) writeHealth() {
 	if q.healthPath == "" {
 		return
 	}
 	q.mu.Lock()
 	bufEvents := len(q.buf)
 	bufBytes := q.bytes
+	shipped := q.shipped
+	flushFails := q.flushFails
+	lastFlushOK := q.lastFlushOK
+	lastErr := q.lastErr
+	since := q.sinceLastFlushLocked()
 	q.mu.Unlock()
+
 	status := "ok"
 	errStr := ""
-	if !ok {
+	if lastErr != nil {
 		status = "degraded"
-		if err != nil {
-			errStr = err.Error()
+		errStr = lastErr.Error()
+	}
+	if q.cfg.StallAfter > 0 && bufEvents > 0 && since > q.cfg.StallAfter {
+		status = "stalled"
+		errStr = fmt.Sprintf(
+			"no successful flush in %s (threshold %s) while %d events (%d bytes) are buffered",
+			since.Truncate(time.Second), q.cfg.StallAfter, bufEvents, bufBytes)
+		if lastErr != nil {
+			errStr += "; last upload error: " + lastErr.Error()
 		}
 	}
+
+	lastFlushStr := ""
+	if !lastFlushOK.IsZero() {
+		lastFlushStr = lastFlushOK.UTC().Format(time.RFC3339)
+	}
 	payload, _ := json.MarshalIndent(map[string]any{
-		"status":          status,
-		"buffered_events": bufEvents,
-		"buffered_bytes":  bufBytes,
-		"events_shipped":  q.shipped,
-		"flush_failures":  q.flushFails,
-		"last_flush_ok":   q.lastFlushOK.UTC().Format(time.RFC3339),
-		"last_error":      errStr,
-		"updated_at":      time.Now().UTC().Format(time.RFC3339),
+		"status":              status,
+		"buffered_events":     bufEvents,
+		"buffered_bytes":      bufBytes,
+		"max_buffered_events": q.cfg.MaxBufferedEvents,
+		"max_buffered_bytes":  q.cfg.MaxBufferedBytes,
+		"events_shipped":      shipped,
+		"flush_failures":      flushFails,
+		"last_flush_ok":       lastFlushStr,
+		"last_error":          errStr,
+		"updated_at":          time.Now().UTC().Format(time.RFC3339),
 	}, "", "  ")
 	_ = os.WriteFile(q.healthPath, payload, 0o600)
+}
+
+// sinceLastFlushLocked reports how long it has been since the last
+// successful upload, falling back to the queue's construction time when
+// nothing has shipped yet. Caller must hold q.mu.
+func (q *flushQueue) sinceLastFlushLocked() time.Duration {
+	anchor := q.lastFlushOK
+	if anchor.IsZero() {
+		anchor = q.startedAt
+	}
+	if anchor.IsZero() {
+		return 0
+	}
+	return time.Since(anchor)
 }
 
 // pendingCount returns how many envelopes are currently buffered.

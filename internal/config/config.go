@@ -34,6 +34,23 @@ type Config struct {
 	FlushInterval  time.Duration `json:"-"`
 	FlushIntervalS int           `json:"flush_interval_seconds"`
 
+	// MaxBufferedBytes / MaxBufferedEvents bound the flush queue's
+	// in-memory backlog. They are the daemon's own backpressure
+	// threshold: once the buffer would exceed either cap the queue sheds
+	// the incoming push and the watcher re-parses that byte range on its
+	// next tick (no data loss, just delayed delivery).
+	//
+	// These MUST stay comfortably below the cgroup ceiling in
+	// deploy/systemd/code-telemetry.service. If the app-level cap sits
+	// above MemoryHigh= the kernel starts throttling the process before
+	// the daemon ever sheds, the drain goroutine stalls, and the daemon
+	// goes silent without ever recording a failure. See
+	// DefaultMaxBufferedBytes for the arithmetic.
+	//
+	// Zero or negative values fall back to the defaults below.
+	MaxBufferedBytes  int `json:"max_buffered_bytes"`
+	MaxBufferedEvents int `json:"max_buffered_events"`
+
 	// Codex stores event-level telemetry in ~/.codex/logs_2.sqlite. We tail
 	// the `logs` table by autoincrement id and ship new rows as JSONL chunks
 	// through the same endpoint as transcripts.
@@ -96,6 +113,36 @@ type CwdResolverConfig struct {
 	StatePath       string `json:"state_path,omitempty"`
 }
 
+// Buffer-ceiling defaults. These are the single source of truth — the
+// flush queue's internal fallbacks are defined in terms of these
+// constants so config and daemon can never drift apart.
+//
+// Sizing, against the shipped unit's MemoryHigh=512M / MemoryMax=768M
+// (deploy/systemd/code-telemetry.service):
+//
+//	 64 MiB   accounted backlog (payload bytes + 256 B/event envelope tax)
+//	×1.5      real retained size — the accounting undercounts the Event
+//	          struct, its interned strings and the slice headers
+//	×2        Go heap headroom; at the default GOGC=100 the heap grows to
+//	          roughly twice the live set before a collection runs
+//	+ 4 MiB   the marshalled batch body held during an in-flight upload
+//	+ ~50 MiB base RSS (runtime, watcher fd table, cwd-resolver state)
+//	≈ 250 MiB peak
+//
+// That leaves >2x headroom under MemoryHigh, so the daemon reaches its
+// own shed-and-re-parse path long before the kernel ever throttles it.
+// Degrading gracefully is always preferable to a cgroup stall: a shed
+// push is re-parsed on the next watcher tick, whereas a throttled
+// process wedges the drain goroutine with no error recorded anywhere.
+//
+// The event cap is the secondary guard, for a backlog of many tiny
+// events that stays under the byte cap: 100_000 events x ~600 B real
+// retained ≈ 60 MiB, which lands in the same envelope as the byte cap.
+const (
+	DefaultMaxBufferedBytes  = 64 * 1024 * 1024
+	DefaultMaxBufferedEvents = 100_000
+)
+
 func Load() (*Config, error) {
 	c := defaults()
 
@@ -116,6 +163,15 @@ func Load() (*Config, error) {
 	c.HTTPTimeout = time.Duration(c.HTTPTimeoutS) * time.Second
 	c.SnapshotInterval = time.Duration(c.SnapshotIntervalS) * time.Second
 	c.FlushInterval = time.Duration(c.FlushIntervalS) * time.Second
+
+	// A config that pins these to 0 (or something negative) gets the
+	// defaults rather than an unbounded — or instantly-full — buffer.
+	if c.MaxBufferedBytes <= 0 {
+		c.MaxBufferedBytes = DefaultMaxBufferedBytes
+	}
+	if c.MaxBufferedEvents <= 0 {
+		c.MaxBufferedEvents = DefaultMaxBufferedEvents
+	}
 
 	if c.NeuraBaseURL == "" {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
@@ -144,6 +200,8 @@ func defaults() *Config {
 		MaxBatchBytes:     4 * 1024 * 1024,
 		SnapshotIntervalS: 24 * 60 * 60,
 		FlushIntervalS:    2,
+		MaxBufferedBytes:  DefaultMaxBufferedBytes,
+		MaxBufferedEvents: DefaultMaxBufferedEvents,
 		CwdResolver: CwdResolverConfig{
 			Enabled:         true,
 			TTLHours:        6,
@@ -186,6 +244,16 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("CODE_TELEMETRY_FLUSH_INTERVAL"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			c.FlushIntervalS = n
+		}
+	}
+	if v := os.Getenv("CODE_TELEMETRY_MAX_BUFFERED_BYTES"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.MaxBufferedBytes = n
+		}
+	}
+	if v := os.Getenv("CODE_TELEMETRY_MAX_BUFFERED_EVENTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.MaxBufferedEvents = n
 		}
 	}
 	if v := os.Getenv("CWD_RESOLVER_ENABLED"); v != "" {
