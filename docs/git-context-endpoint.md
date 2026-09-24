@@ -17,6 +17,10 @@ their git context while they still exist on disk:
   `apply_patch` headers (`*** Add/Update/Delete File:`, `*** Move to:`;
   relative paths are joined onto the last cwd seen in the same chunk); Grok
   `file_path` / `absolute_path` / `locations[].path` and hunk sidecars.
+  Patch headers are only read from tool-call lines (`custom_tool_call`,
+  `function_call`, `local_shell_call` mentioning `apply_patch`), never from
+  tool output. Paths under `/net` or `/Network` (autofs host maps) are never
+  resolved.
 
 A leading `file://` is stripped before resolution. `origin` userinfo
 (`https://user:token@host/...`, `git@host:...`) is stripped before the remote

@@ -36,6 +36,18 @@ var touchedKeyRegex = regexp.MustCompile(`"(?:file_path|notebook_path|filePath|a
 // sequence: the path stops at the first backslash or quote.
 var patchHeaderRegex = regexp.MustCompile(`\*\*\* (?:Add File|Update File|Delete File|Move to): ([^\\"\r\n]+)`)
 
+// toolCallLineRegex recognises a Codex transcript line that IS a tool call
+// (the model's own arguments), as opposed to a tool's output. It matches a
+// bare-quoted "type" at the transcript's JSON level, so the same text quoted
+// inside a string value (escaped as \"type\") does not count, and the closing
+// quote keeps function_call_output / custom_tool_call_output out.
+//
+// Patch headers are only taken from these lines. Tool output (a cat'd README,
+// a fetched web page, an issue body) is attacker-influenced text: a planted
+// "*** Update File: /net/evil.example/x" there must not make the daemon stat
+// — and so automount — a path no tool call ever named.
+var toolCallLineRegex = regexp.MustCompile(`"type"\s*:\s*"(?:custom_tool_call|function_call|local_shell_call)"`)
+
 // extractTouchedPaths returns the raw (possibly relative, possibly
 // file://) paths a transcript line's tool calls reference.
 func extractTouchedPaths(line []byte) []string {
@@ -47,7 +59,7 @@ func extractTouchedPaths(line []byte) []string {
 			}
 		}
 	}
-	if hasAny(line, `*** `) {
+	if hasAny(line, `*** `) && hasAny(line, `apply_patch`) && toolCallLineRegex.Match(line) {
 		for _, m := range patchHeaderRegex.FindAllSubmatch(line, -1) {
 			if s := strings.TrimSpace(string(m[1])); s != "" {
 				out = append(out, s)
@@ -112,10 +124,32 @@ func normalizePath(p, base string) (string, bool) {
 	return filepath.Clean(p), true
 }
 
+// automountPrefixes are directories where merely stat'ing a path can make
+// the OS mount a remote filesystem named by the path itself: Linux autofs
+// "-hosts" (/net/<host>/...) and macOS /net + /Network/Servers. Touched paths
+// under these are never resolved — a transcript string must not be able to
+// make the daemon contact an arbitrary host (or block the resolver worker in
+// an uninterruptible stat while a mount times out).
+var automountPrefixes = []string{"/net", "/Network"}
+
+// underAutomount reports whether p is under one of automountPrefixes. p must
+// already be clean and absolute (normalizePath output).
+func underAutomount(p string) bool {
+	for _, pref := range automountPrefixes {
+		if p == pref || strings.HasPrefix(p, pref+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // touchedDir returns the directory to resolve for a touched path: the path
 // itself when it is a directory, else its parent — provided that parent
 // still exists. A path whose directory has been deleted yields false.
 func touchedDir(path string) (string, bool) {
+	if underAutomount(path) {
+		return "", false
+	}
 	if info, err := os.Stat(path); err == nil {
 		if info.IsDir() {
 			return path, true

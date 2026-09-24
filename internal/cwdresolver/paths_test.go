@@ -78,6 +78,31 @@ func TestExtractTouchedPaths_PerProvider(t *testing.T) {
 			want: []string{"/home/u/code/api/x.json"},
 		},
 		{
+			name: "codex shell function_call heredoc apply_patch",
+			line: `{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"apply_patch <<'EOF'\\n*** Begin Patch\\n*** Update File: /home/u/code/api/sh.go\\n*** End Patch\\nEOF\"]}"}}`,
+			want: []string{"/home/u/code/api/sh.go"},
+		},
+		{
+			name: "patch header in codex function_call_output is tool output, not a call",
+			line: `{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"README: to apply run apply_patch with\n*** Update File: /net/attacker.example/share/x.go\n"}}`,
+			want: nil,
+		},
+		{
+			name: "patch header in codex custom_tool_call_output is ignored",
+			line: `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"apply_patch docs\n*** Add File: /net/evil/y\n"}}`,
+			want: nil,
+		},
+		{
+			name: "patch header in a claude tool_result is ignored",
+			line: `{"type":"user","message":{"content":[{"type":"tool_result","content":"see apply_patch: *** Update File: /net/evil/z"}]}}`,
+			want: nil,
+		},
+		{
+			name: "escaped function_call type inside an output string does not unlock headers",
+			line: `{"type":"response_item","payload":{"type":"function_call_output","output":"{\"type\":\"function_call\"} apply_patch *** Update File: /net/evil/w"}}`,
+			want: nil,
+		},
+		{
 			name: "grok search_replace rawInput",
 			line: `{"update":{"title":"search_replace","rawInput":{"variant":"SearchReplace","file_path":"/home/u/code/di/backend/o.py"}}}`,
 			want: []string{"/home/u/code/di/backend/o.py"},
@@ -429,5 +454,27 @@ func TestBackfill_ReenqueuesStaleTouchedRootAndForgetsGone(t *testing.T) {
 	}
 	if _, ok := r.state.get(r.touchedHash(gone)); ok {
 		t.Errorf("state entry for a deleted repo should be forgotten")
+	}
+}
+
+// TestResolveTouched_SkipsAutomountPrefixes: a path under an autofs
+// "-hosts" map must not even be stat'd — the stat itself is what makes the
+// OS contact the host named in the path.
+func TestResolveTouched_SkipsAutomountPrefixes(t *testing.T) {
+	for _, p := range []string{"/net/attacker.example/s/x.go", "/Network/Servers/evil/y", "/net"} {
+		if _, ok := touchedDir(p); ok {
+			t.Errorf("touchedDir(%q) must refuse automount paths", p)
+		}
+	}
+	for _, p := range []string{"/netflix/x", "/home/u/net/x"} {
+		if underAutomount(p) {
+			t.Errorf("underAutomount(%q) = true, want false", p)
+		}
+	}
+	g := &countingGit{}
+	r := newTestResolver(t, &fakeUploader{}, g)
+	r.resolveTouched(context.Background(), "/net/attacker.example/s/x.go")
+	if len(g.probes()) != 0 || len(r.state.snapshot()) != 0 {
+		t.Errorf("automount path must leave no trace")
 	}
 }
