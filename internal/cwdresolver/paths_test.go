@@ -343,8 +343,16 @@ func TestDirRootCache_ReusesAncestorAnswer(t *testing.T) {
 	if got := c.lookup(a); got != repo {
 		t.Fatalf("lookup = %q, want %q", got, repo)
 	}
-	for _, d := range []string{a, filepath.Join(repo, "a"), repo} {
-		if e, ok := c.m[d]; !ok || e.root != repo {
+	// The walk caches by *physical* directory. On macOS t.TempDir() lives
+	// under /var, a symlink to /private/var, so the map keys differ from
+	// the logical paths even though lookup answers in logical terms.
+	physRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{filepath.Join("a", "b"), "a", ""} {
+		d := filepath.Join(physRepo, rel)
+		if e, ok := c.m[d]; !ok || e.root != physRepo {
 			t.Errorf("walk did not cache %q", d)
 		}
 	}
