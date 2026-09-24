@@ -57,6 +57,15 @@ func (s *stateFile) put(hash string, entry CwdContextEntry) {
 	s.mu.Unlock()
 }
 
+func (s *stateFile) delete(hash string) {
+	s.mu.Lock()
+	if _, ok := s.data[hash]; ok {
+		delete(s.data, hash)
+		s.version++
+	}
+	s.mu.Unlock()
+}
+
 func (s *stateFile) snapshot() []CwdContextEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()

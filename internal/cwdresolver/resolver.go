@@ -1,18 +1,34 @@
-// Package cwdresolver resolves a working directory to its git context
-// (remote URL, repo slug, branch, commit) at the moment the directory still
-// exists on disk, and ships that context to Neura.
+// Package cwdresolver resolves the directories an agent session works in to
+// their git context (toplevel, remote URL, branch, commit) at the moment
+// they still exist on disk, and ships that context to Neura's
+// POST /api/telemetry/git-context (contract v1).
+//
+// Two kinds of directory are resolved:
+//
+//   - kind="cwd": the session's launch directory, from every "cwd":"..."
+//     value in a transcript. Shipped only when it is inside a repo, keyed on
+//     the repo toplevel (not the cwd itself).
+//   - kind="touched_path": the git toplevel of any absolute file path a tool
+//     call read or edited (Claude Read/Edit/Write/MultiEdit/NotebookEdit,
+//     Codex apply_patch headers, Grok file tools). A session launched in
+//     $HOME that edits ~/code/app/x.ts is attributed to ~/code/app this way.
 //
 // The resolver is driven from two sources:
 //
 //  1. Inline: the watcher/tailer calls (*Resolver).Observe with new bytes
-//     read from a transcript file. A regex extracts any "cwd":"..." values
+//     read from a transcript file. Regexes extract cwds and touched paths
 //     and they are enqueued for resolution.
-//  2. Periodic: a backfill ticker re-scans state entries past their TTL and
-//     re-resolves them, plus walks the transcript roots for recently
-//     modified files and enqueues any cwd not yet known.
+//  2. Periodic: a backfill ticker re-scans state entries past their TTL (or
+//     written by an older ResolverVersion) and re-resolves them, plus walks
+//     the transcript roots for recently modified files.
+//
+// Resolved entries are batched in memory and POSTed at most once per
+// Config.UploadInterval (or immediately once a full batch of
+// MaxGitContextBatch accumulates).
 package cwdresolver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,8 +46,32 @@ import (
 )
 
 // ResolverVersion is the current resolver logic version. Bump when the
-// resolution algorithm changes in a way that should force re-resolution.
-const ResolverVersion = 1
+// resolution algorithm changes in a way that should force re-resolution:
+// state entries written by an older version are treated as stale, so every
+// known cwd is re-resolved (and shipped) once after an upgrade.
+//
+// v2: git toplevel (root_path), touched-path resolution, userinfo-stripped
+// remotes, file:// cwd normalisation, git-context upload contract v1.
+const ResolverVersion = 2
+
+// Entry kinds, as sent in the git-context contract's "kind" field.
+const (
+	KindCwd         = "cwd"
+	KindTouchedPath = "touched_path"
+)
+
+// MaxGitContextBatch is the contract's per-request entry ceiling. The server
+// answers 413 {"error":"too_many_entries"} above it.
+const MaxGitContextBatch = 500
+
+// maxPendingUploads bounds the in-memory upload backlog (one slot per
+// kind+root, so this is "distinct repos", not "files touched"). Entries past
+// the cap are dropped; the TTL re-resolution re-ships them later.
+const maxPendingUploads = 5_000
+
+// touchQueueCapacity is the touched-path queue depth. Kept separate from
+// the cwd queue so a burst of file paths can never crowd out cwds.
+const touchQueueCapacity = 4096
 
 // hotCacheCapacity bounds the in-memory "seen recently" cwd set.
 const hotCacheCapacity = 10_000
@@ -55,12 +95,42 @@ type CwdContextEntry struct {
 	MainRepoPath    string    `json:"main_repo_path,omitempty"`
 	CapturedAt      time.Time `json:"captured_at"`
 	ResolverVersion int       `json:"resolver_version"`
+
+	// Kind is KindCwd or KindTouchedPath. Empty on state written before
+	// ResolverVersion 2, which only ever held cwds.
+	Kind string `json:"kind,omitempty"`
+	// RootPath is the git toplevel (in the caller's path namespace, see
+	// logicalRoot). Empty when the directory is not inside a work tree.
+	RootPath string `json:"root_path,omitempty"`
+	// ObservedPath is the file path that triggered a touched_path
+	// resolution. For cwd entries it is the cwd.
+	ObservedPath string `json:"observed_path,omitempty"`
 }
 
-// ContextUploader ships resolved cwd entries to a remote endpoint. The
-// concrete uploader.Client satisfies this interface implicitly.
+// GitContextEntry is one element of the POST /api/telemetry/git-context
+// "entries" array (contract v1). Every field is always present on the wire
+// (no omitempty): the contract's example includes empty strings and false.
+type GitContextEntry struct {
+	RootPath        string    `json:"root_path"`
+	ObservedPath    string    `json:"observed_path"`
+	Kind            string    `json:"kind"`
+	RemoteURL       string    `json:"remote_url"`
+	Branch          string    `json:"branch"`
+	Commit          string    `json:"commit"`
+	IsWorktree      bool      `json:"is_worktree"`
+	MainRepoPath    string    `json:"main_repo_path"`
+	CapturedAt      time.Time `json:"captured_at"`
+	ResolverVersion int       `json:"resolver_version"`
+}
+
+// ContextUploader ships a batch of resolved git contexts (1..500 entries) to
+// Neura. The concrete uploader.Client satisfies this interface implicitly.
+//
+// Errors are classified by type: EndpointNotFoundError (404, old backend)
+// disables upload for the process lifetime; PermanentUploadError drops the
+// batch; anything else keeps the batch for the next interval.
 type ContextUploader interface {
-	UploadCwdContext(ctx context.Context, entry CwdContextEntry) error
+	UploadGitContext(ctx context.Context, deviceID, hostname string, entries []GitContextEntry) error
 }
 
 // Config controls a Resolver.
@@ -77,6 +147,14 @@ type Config struct {
 	// TranscriptRoots is an optional list of directories the backfill loop
 	// walks looking for recently-modified .jsonl files to extract cwds from.
 	TranscriptRoots []string
+
+	// UploadInterval is how often pending git-context entries are POSTed.
+	// A full batch (MaxGitContextBatch) is sent immediately. Default: 30s.
+	UploadInterval time.Duration
+
+	// DeviceID returns the device_id from /api/telemetry/devices/register,
+	// or "" before registration succeeds. Nil means always "".
+	DeviceID func() string
 
 	// FlushInterval controls how often the background flusher writes the
 	// state file when entries have been resolved since the last flush.
@@ -105,6 +183,21 @@ type Resolver struct {
 	gitRunner   gitRunner
 	nowFn       func() time.Time
 	uploaderRef ContextUploader
+
+	// Touched-path pipeline: its own dedupe cache and queue so file paths
+	// never evict or crowd out cwds, plus the stat-only dir → repo-root
+	// cache that keeps it to one git probe per repo per TTL.
+	touchCh  chan string
+	touchHot *hotCache
+	roots    *dirRootCache
+
+	// Upload batch: keyed by kind + "\x00" + root_path, newest wins.
+	pendingMu sync.Mutex
+	pending   map[string]GitContextEntry
+	// uploadMu serialises flushUploads (ticker vs. Flush on shutdown).
+	uploadMu sync.Mutex
+	// flushNow is signalled (non-blocking) when a full batch accumulates.
+	flushNow chan struct{}
 
 	// backfillSem caps in-flight runBackfill goroutines to 1. If a tick
 	// fires while a previous backfill is still walking state + transcript
@@ -135,6 +228,9 @@ func New(cfg Config) (*Resolver, error) {
 	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 5 * time.Second
+	}
+	if cfg.UploadInterval <= 0 {
+		cfg.UploadInterval = 30 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -171,6 +267,11 @@ func New(cfg Config) (*Resolver, error) {
 		nowFn:       now,
 		uploaderRef: cfg.Uploader,
 		backfillSem: make(chan struct{}, 1),
+		touchCh:     make(chan string, touchQueueCapacity),
+		touchHot:    newHotCache(hotCacheCapacity, hotCacheTTL, now),
+		roots:       newDirRootCache(dirRootCacheCapacity, hotCacheTTL, now),
+		pending:     map[string]GitContextEntry{},
+		flushNow:    make(chan struct{}, 1),
 	}
 	return r, nil
 }
@@ -203,6 +304,26 @@ func (r *Resolver) Start(ctx context.Context) error {
 		}
 	}()
 
+	// Upload loop: a separate goroutine so a slow or retrying POST never
+	// stalls resolution (the queues are non-blocking and would drop).
+	uploaderDone := make(chan struct{})
+	go func() {
+		defer close(uploaderDone)
+		t := time.NewTicker(r.cfg.UploadInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			case <-r.flushNow:
+			}
+			if err := r.flushUploads(ctx); err != nil && ctx.Err() == nil {
+				r.log.Warn("cwdresolver: git-context upload failed (kept for next interval)", "err", err)
+			}
+		}
+	}()
+
 	// Kick off one backfill at startup so we catch anything that grew while
 	// the daemon was off. Use the same single-in-flight gate so concurrent
 	// startup + first tick can't both run.
@@ -214,12 +335,15 @@ func (r *Resolver) Start(ctx context.Context) error {
 			// Wait for the flusher to exit before performing the final flush,
 			// otherwise the two could race the state mutex during teardown.
 			<-flusherDone
+			<-uploaderDone
 			if err := r.state.flush(); err != nil {
 				r.log.Warn("cwdresolver: final flush failed", "err", err)
 			}
 			return nil
 		case cwd := <-r.queueCh:
 			r.resolveAndShip(ctx, cwd)
+		case p := <-r.touchCh:
+			r.resolveTouched(ctx, p)
 		case <-backfill.C:
 			r.triggerBackfill(ctx)
 		}
@@ -269,7 +393,8 @@ func (r *Resolver) triggerBackfill(ctx context.Context) {
 // or uploads carry side effects), atomically check-and-mark under the state
 // mutex here.
 func (r *Resolver) Enqueue(cwd string) {
-	if cwd == "" {
+	cwd, ok := normalizePath(cwd, "")
+	if !ok {
 		return
 	}
 	if r.hot.seen(cwd) {
@@ -277,8 +402,7 @@ func (r *Resolver) Enqueue(cwd string) {
 	}
 	// Check TTL against state — if a fresh resolved entry exists, skip.
 	if entry, ok := r.state.get(r.cwdHash(cwd)); ok {
-		age := r.nowFn().Sub(entry.CapturedAt)
-		if age < r.cfg.TTL && entry.Exists && entry.IsGitRepo {
+		if r.isFresh(entry) && entry.Exists && entry.IsGitRepo {
 			return
 		}
 	}
@@ -291,27 +415,71 @@ func (r *Resolver) Enqueue(cwd string) {
 	}
 }
 
-// Observe scans new transcript bytes for cwd values and enqueues each.
-func (r *Resolver) Observe(data []byte) {
-	if len(data) == 0 {
+// EnqueueTouched submits a file (or directory) path a tool call touched.
+// Non-blocking, like Enqueue: hot duplicates and a full queue drop. The
+// path is normalised (file:// stripped) and must be absolute.
+func (r *Resolver) EnqueueTouched(path string) {
+	p, ok := normalizePath(path, "")
+	if !ok {
 		return
 	}
-	matches := r.cwdRegex.FindAllSubmatch(data, -1)
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		// Unescape minimal JSON escapes for backslashes and quotes — most
-		// real cwds are plain absolute paths, but be defensive.
-		r.Enqueue(unescapeJSONString(string(m[1])))
+	if r.touchHot.seen(p) {
+		return
+	}
+	r.touchHot.mark(p)
+	select {
+	case r.touchCh <- p:
+	default:
+		r.log.Debug("cwdresolver: touch queue full, dropping", "path", p)
 	}
 }
 
-// Flush forces a state write. Safe to call from any goroutine — the state
-// file has its own mutex — and crucially safe to call after Start has
-// returned (which is the shutdown path).
-func (r *Resolver) Flush(_ context.Context) error {
-	return r.state.flush()
+// Observe scans new transcript bytes for cwd values and touched file paths
+// and enqueues each. Lines are processed in order so a relative apply_patch
+// path can be resolved against the most recent cwd seen in the same chunk
+// (Codex patches are usually cwd-relative); with no cwd in the chunk a
+// relative path is skipped — it is under the session cwd, which is
+// resolved on its own.
+func (r *Resolver) Observe(data []byte) {
+	lastCwd := ""
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			data = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		for _, m := range r.cwdRegex.FindAllSubmatch(line, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			// Unescape minimal JSON escapes for backslashes and quotes — most
+			// real cwds are plain absolute paths, but be defensive.
+			cwd := unescapeJSONString(string(m[1]))
+			r.Enqueue(cwd)
+			if n, ok := normalizePath(cwd, ""); ok {
+				lastCwd = n
+			}
+		}
+		for _, p := range extractTouchedPaths(line) {
+			if n, ok := normalizePath(p, lastCwd); ok {
+				r.EnqueueTouched(n)
+			}
+		}
+	}
+}
+
+// Flush forces a state write and a best-effort upload of pending
+// git-context entries (bounded by ctx). Safe to call from any goroutine —
+// the state file has its own mutex — and crucially safe to call after
+// Start has returned (which is the shutdown path).
+func (r *Resolver) Flush(ctx context.Context) error {
+	stateErr := r.state.flush()
+	uploadErr := r.flushUploads(ctx)
+	return errors.Join(stateErr, uploadErr)
 }
 
 func (r *Resolver) resolveAndShip(ctx context.Context, cwd string) {
@@ -323,23 +491,188 @@ func (r *Resolver) resolveAndShip(ctx context.Context, cwd string) {
 	// I/O-bound and starved the queueCh (Enqueue dropped via the default
 	// case). The flusher writes at most once per interval, and Start
 	// guarantees a final flush on shutdown.
+	//
+	// Contract: a cwd outside any repo is never sent.
+	if entry.IsGitRepo && entry.RootPath != "" {
+		r.queueUpload(entry.toWire(KindCwd, cwd))
+	}
+}
+
+// resolveTouched resolves the repo a touched path lives in. The expensive
+// step (git exec) runs at most once per repo root per TTL: the dir → root
+// walk is stat-only and cached, and a fresh state entry for the root
+// short-circuits before any git runs.
+func (r *Resolver) resolveTouched(ctx context.Context, path string) {
+	dir, ok := touchedDir(path)
+	if !ok {
+		// Gone already (deleted file in a deleted dir): skip silently.
+		return
+	}
+	root := r.roots.lookup(dir)
+	if root == "" {
+		return
+	}
+	key := r.touchedHash(root)
+	if prev, ok := r.state.get(key); ok && r.isFresh(prev) {
+		return
+	}
+	entry := CwdContextEntry{
+		Hostname:        r.cfg.Hostname,
+		Cwd:             root,
+		CwdHash:         key,
+		Exists:          true,
+		CapturedAt:      r.nowFn(),
+		ResolverVersion: ResolverVersion,
+		Kind:            KindTouchedPath,
+		ObservedPath:    path,
+	}
+	probeGit(ctx, r.gitRunner, r.cfg.GitTimeout, root, &entry)
+	r.state.put(key, entry)
+	if entry.IsGitRepo && entry.RootPath != "" {
+		r.queueUpload(entry.toWire(KindTouchedPath, path))
+	}
+}
+
+// isFresh reports whether a state entry is inside its TTL and was written
+// by the current resolver logic.
+func (r *Resolver) isFresh(e CwdContextEntry) bool {
+	return r.nowFn().Sub(e.CapturedAt) < r.cfg.TTL && e.ResolverVersion >= ResolverVersion
+}
+
+// toWire projects a resolved state entry onto the contract's entry shape.
+// captured_at is truncated to whole seconds in UTC so the wire value is a
+// plain RFC 3339 timestamp every ISO parser accepts.
+func (e CwdContextEntry) toWire(kind, observed string) GitContextEntry {
+	return GitContextEntry{
+		RootPath:        e.RootPath,
+		ObservedPath:    observed,
+		Kind:            kind,
+		RemoteURL:       StripUserinfo(e.RemoteURL),
+		Branch:          e.Branch,
+		Commit:          e.Commit,
+		IsWorktree:      e.IsWorktree,
+		MainRepoPath:    e.MainRepoPath,
+		CapturedAt:      e.CapturedAt.UTC().Truncate(time.Second),
+		ResolverVersion: ResolverVersion,
+	}
+}
+
+// queueUpload adds an entry to the pending batch (newest wins per
+// kind+root) and wakes the upload loop once a full batch is waiting.
+func (r *Resolver) queueUpload(e GitContextEntry) {
 	if !r.uploadEnabled() || r.uploaderRef == nil {
 		return
 	}
-	if err := r.uploaderRef.UploadCwdContext(ctx, entry); err != nil {
+	k := e.Kind + "\x00" + e.RootPath
+	r.pendingMu.Lock()
+	if _, exists := r.pending[k]; !exists && len(r.pending) >= maxPendingUploads {
+		r.pendingMu.Unlock()
+		r.log.Debug("cwdresolver: upload backlog full, dropping", "root", e.RootPath)
+		return
+	}
+	r.pending[k] = e
+	n := len(r.pending)
+	r.pendingMu.Unlock()
+	if n >= MaxGitContextBatch {
+		select {
+		case r.flushNow <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// pendingCount returns the number of entries awaiting upload.
+func (r *Resolver) pendingCount() int {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return len(r.pending)
+}
+
+// flushUploads POSTs pending entries in batches of at most
+// MaxGitContextBatch until the backlog is empty or a request fails.
+//
+//   - success: the sent entries leave the backlog (unless a newer value for
+//     the same key arrived mid-request).
+//   - EndpointNotFoundError (404, old backend): upload is disabled for the
+//     process lifetime and the backlog is discarded.
+//   - PermanentUploadError: that batch is dropped; the rest continue.
+//   - anything else (5xx after the uploader's own backoff, 401/403,
+//     transport): the backlog is kept for the next interval.
+func (r *Resolver) flushUploads(ctx context.Context) error {
+	r.uploadMu.Lock()
+	defer r.uploadMu.Unlock()
+	for {
+		if !r.uploadEnabled() || r.uploaderRef == nil {
+			r.clearPending()
+			return nil
+		}
+		keys, batch := r.nextBatch()
+		if len(batch) == 0 {
+			return nil
+		}
+		deviceID := ""
+		if r.cfg.DeviceID != nil {
+			deviceID = r.cfg.DeviceID()
+		}
+		err := r.uploaderRef.UploadGitContext(ctx, deviceID, r.cfg.Hostname, batch)
+		if err == nil {
+			r.removeSent(keys, batch)
+			continue
+		}
 		var notFound endpointNotFoundError
 		if errors.As(err, &notFound) {
-			r.log.Warn("cwdresolver: upload endpoint missing, degrading to local-only", "cwd", cwd)
+			r.log.Warn("cwdresolver: git-context endpoint missing, degrading to local-only", "url", notFound.URL)
 			r.disableUpload()
-			return
+			r.clearPending()
+			return nil
 		}
 		var permanent permanentUploadError
 		if errors.As(err, &permanent) {
-			r.log.Warn("cwdresolver: upload rejected (no retry)", "cwd", cwd, "err", err)
-			return
+			r.log.Warn("cwdresolver: git-context batch rejected (dropped)", "entries", len(batch), "err", err)
+			r.removeSent(keys, batch)
+			continue
 		}
-		r.log.Warn("cwdresolver: upload failed (will retry next backfill)", "cwd", cwd, "err", err)
+		return err
 	}
+}
+
+// nextBatch copies up to MaxGitContextBatch pending entries, in key order
+// so batches are deterministic.
+func (r *Resolver) nextBatch() ([]string, []GitContextEntry) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if len(r.pending) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(r.pending))
+	for k := range r.pending {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > MaxGitContextBatch {
+		keys = keys[:MaxGitContextBatch]
+	}
+	batch := make([]GitContextEntry, len(keys))
+	for i, k := range keys {
+		batch[i] = r.pending[k]
+	}
+	return keys, batch
+}
+
+func (r *Resolver) removeSent(keys []string, sent []GitContextEntry) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	for i, k := range keys {
+		if cur, ok := r.pending[k]; ok && cur == sent[i] {
+			delete(r.pending, k)
+		}
+	}
+}
+
+func (r *Resolver) clearPending() {
+	r.pendingMu.Lock()
+	r.pending = map[string]GitContextEntry{}
+	r.pendingMu.Unlock()
 }
 
 // resolveCwd performs the full resolution for a single cwd. Always returns
@@ -380,7 +713,20 @@ func (r *Resolver) runBackfill(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if now.Sub(entry.CapturedAt) >= r.cfg.TTL {
+		if entry.Kind == KindTouchedPath {
+			if r.isFresh(entry) {
+				continue
+			}
+			if _, err := os.Stat(entry.Cwd); err != nil {
+				// The repo is gone; forget it rather than re-stat forever.
+				r.state.delete(entry.CwdHash)
+				continue
+			}
+			r.touchHot.forget(entry.Cwd)
+			r.EnqueueTouched(entry.Cwd)
+			continue
+		}
+		if !r.isFresh(entry) {
 			r.Enqueue(entry.Cwd)
 			continue
 		}
@@ -448,6 +794,13 @@ func (r *Resolver) sampleFileForCwd(path string, size int64, sampleBytes int64) 
 
 func (r *Resolver) cwdHash(cwd string) string {
 	sum := sha256.Sum256([]byte(r.cfg.Hostname + "\x00" + cwd))
+	return hex.EncodeToString(sum[:])
+}
+
+// touchedHash keys a touched_path state entry by repo root. The kind prefix
+// keeps it distinct from a cwd entry for the same directory.
+func (r *Resolver) touchedHash(root string) string {
+	sum := sha256.Sum256([]byte(r.cfg.Hostname + "\x00" + KindTouchedPath + "\x00" + root))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -549,6 +902,12 @@ func (h *hotCache) seen(cwd string) bool {
 		return false
 	}
 	return true
+}
+
+func (h *hotCache) forget(key string) {
+	h.mu.Lock()
+	delete(h.stamps, key)
+	h.mu.Unlock()
 }
 
 func (h *hotCache) mark(cwd string) {

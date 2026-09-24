@@ -3,6 +3,7 @@ package cwdresolver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -13,26 +14,43 @@ import (
 	"time"
 )
 
-// fakeUploader records every entry it receives. err, if non-nil, is
+// fakeUploader records every batch it receives. err, if non-nil, is
 // returned from every call.
 type fakeUploader struct {
-	mu      sync.Mutex
-	entries []CwdContextEntry
-	err     error
+	mu        sync.Mutex
+	batches   [][]GitContextEntry
+	deviceIDs []string
+	hostnames []string
+	entries   []GitContextEntry
+	err       error
 }
 
-func (f *fakeUploader) UploadCwdContext(_ context.Context, entry CwdContextEntry) error {
+func (f *fakeUploader) UploadGitContext(_ context.Context, deviceID, hostname string, entries []GitContextEntry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.entries = append(f.entries, entry)
+	cp := append([]GitContextEntry(nil), entries...)
+	f.batches = append(f.batches, cp)
+	f.deviceIDs = append(f.deviceIDs, deviceID)
+	f.hostnames = append(f.hostnames, hostname)
+	f.entries = append(f.entries, cp...)
 	return f.err
 }
 
-func (f *fakeUploader) seen() []CwdContextEntry {
+func (f *fakeUploader) seen() []GitContextEntry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]CwdContextEntry, len(f.entries))
+	out := make([]GitContextEntry, len(f.entries))
 	copy(out, f.entries)
+	return out
+}
+
+func (f *fakeUploader) batchSizes() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]int, len(f.batches))
+	for i, b := range f.batches {
+		out[i] = len(b)
+	}
 	return out
 }
 
@@ -126,11 +144,12 @@ func TestEnqueue_TTLDedup(t *testing.T) {
 	dir := t.TempDir()
 	// Preload state with a fresh entry — TTL skip should apply.
 	r.state.put(r.cwdHash(dir), CwdContextEntry{
-		Cwd:        dir,
-		CwdHash:    r.cwdHash(dir),
-		Exists:     true,
-		IsGitRepo:  true,
-		CapturedAt: now.Add(-5 * time.Minute),
+		Cwd:             dir,
+		CwdHash:         r.cwdHash(dir),
+		Exists:          true,
+		IsGitRepo:       true,
+		CapturedAt:      now.Add(-5 * time.Minute),
+		ResolverVersion: ResolverVersion,
 	})
 
 	r.Enqueue(dir)
@@ -165,69 +184,249 @@ func TestResolveCwd_MissingDir(t *testing.T) {
 
 func TestResolveAndShip_UploadsAndPersists(t *testing.T) {
 	up := &fakeUploader{}
-	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
-		"rev-parse --is-inside-work-tree":            "true",
-		"rev-parse --git-common-dir":                 "/x/.git",
-		"rev-parse --git-dir":                        "/x/.git",
-		"config --get remote.origin.url":             "git@github.com:Owner/Repo.git",
-		"rev-parse --abbrev-ref HEAD":                "main",
-		"rev-parse HEAD":                             "0123456789abcdef0123456789abcdef01234567",
-		"rev-parse --show-superproject-working-tree": "",
-	}})
 	// The path-safety guard added in git.go rejects /tmp by default; this
 	// test uses a t.TempDir() under /tmp and would otherwise be skipped
 	// by safeToProbe before probeGit ever calls the fake git runner.
 	allowTempDirs(t)
 	dir := t.TempDir()
+	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
+		"rev-parse --is-inside-work-tree": "true",
+		"rev-parse --show-toplevel":       dir,
+		"rev-parse --git-common-dir":      ".git",
+		"rev-parse --git-dir":             ".git",
+		"config --get remote.origin.url":  "https://x-access-token:ghp_secret@github.com/Owner/Repo.git",
+		"rev-parse --abbrev-ref HEAD":     "main",
+		"rev-parse HEAD":                  "0123456789abcdef0123456789abcdef01234567",
+	}})
+	r.cfg.DeviceID = func() string { return "dev-9" }
 	r.resolveAndShip(context.Background(), dir)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	got := up.seen()
 	if len(got) != 1 {
 		t.Fatalf("expected 1 upload, got %d", len(got))
 	}
-	if got[0].RepoSlug != "Owner/Repo" {
-		t.Errorf("slug = %q", got[0].RepoSlug)
+	want := GitContextEntry{
+		RootPath:        dir,
+		ObservedPath:    dir,
+		Kind:            KindCwd,
+		RemoteURL:       "https://github.com/Owner/Repo.git",
+		Branch:          "main",
+		Commit:          "0123456789abcdef0123456789abcdef01234567",
+		CapturedAt:      time.Unix(1_700_000_000, 0).UTC(),
+		ResolverVersion: 2,
 	}
-	if !got[0].Exists || !got[0].IsGitRepo {
-		t.Errorf("entry flags wrong: %+v", got[0])
+	if got[0] != want {
+		t.Errorf("entry\n got %+v\nwant %+v", got[0], want)
 	}
-	// State should also be persisted.
+	if up.deviceIDs[0] != "dev-9" || up.hostnames[0] != "laptop" {
+		t.Errorf("device/host = %q/%q", up.deviceIDs[0], up.hostnames[0])
+	}
+	// State should also be persisted — with the credential stripped.
 	stored, ok := r.state.get(r.cwdHash(dir))
 	if !ok || stored.Cwd != dir {
-		t.Errorf("entry not persisted")
+		t.Fatalf("entry not persisted")
+	}
+	if strings.Contains(stored.RemoteURL, "ghp_secret") {
+		t.Errorf("token persisted to state: %q", stored.RemoteURL)
+	}
+	if r.pendingCount() != 0 {
+		t.Errorf("pending not drained after success")
 	}
 }
 
-func TestResolveAndShip_404DegradesToLocal(t *testing.T) {
-	up := &fakeUploader{err: EndpointNotFoundError{URL: "x"}}
+func TestResolveAndShip_CwdOutsideRepoNotSent(t *testing.T) {
+	up := &fakeUploader{}
 	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
 		"rev-parse --is-inside-work-tree": "false",
 	}})
+	r.resolveAndShip(context.Background(), t.TempDir())
+	r.resolveAndShip(context.Background(), "/this/does/not/exist/9f3b")
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(up.seen()); n != 0 {
+		t.Errorf("non-repo cwd must not be sent, got %d entries", n)
+	}
+}
+
+func TestResolveAndShip_CwdInSubdirSendsToplevel(t *testing.T) {
+	up := &fakeUploader{}
+	allowTempDirs(t)
+	root := t.TempDir()
+	sub := filepath.Join(root, "pkg", "api")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
+		"rev-parse --is-inside-work-tree": "true",
+		"rev-parse --show-toplevel":       root,
+	}})
+	r.resolveAndShip(context.Background(), sub)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := up.seen()
+	if len(got) != 1 || got[0].RootPath != root || got[0].ObservedPath != sub || got[0].Kind != KindCwd {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// gitRepoAnswers is a fakeGit config for a resolvable repo at root.
+func gitRepoAnswers(root string) fakeGit {
+	return fakeGit{answers: map[string]string{
+		"rev-parse --is-inside-work-tree": "true",
+		"rev-parse --show-toplevel":       root,
+	}}
+}
+
+func TestFlushUploads_404DisablesForProcessLifetime(t *testing.T) {
+	allowTempDirs(t)
+	up := &fakeUploader{err: EndpointNotFoundError{URL: "x"}}
 	dir := t.TempDir()
+	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatalf("404 should be absorbed, got %v", err)
+	}
 	if r.uploadEnabled() {
 		t.Errorf("expected upload disabled after 404")
 	}
+	if r.pendingCount() != 0 {
+		t.Errorf("backlog should be discarded after 404")
+	}
 
-	// Subsequent resolves should not call the uploader anymore.
+	// Subsequent resolves should not reach the uploader anymore.
 	up.mu.Lock()
-	up.entries = nil
+	up.entries, up.batches = nil, nil
 	up.mu.Unlock()
 	r.resolveAndShip(context.Background(), dir)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if seen := up.seen(); len(seen) != 0 {
 		t.Errorf("expected no more uploads, got %d", len(seen))
 	}
 }
 
-func TestResolveAndShip_PermanentErrorDoesNotDisable(t *testing.T) {
+func TestFlushUploads_PermanentErrorDropsBatchButStaysEnabled(t *testing.T) {
+	allowTempDirs(t)
 	up := &fakeUploader{err: PermanentUploadError{Status: 422, Body: "nope"}}
-	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
-		"rev-parse --is-inside-work-tree": "false",
-	}})
 	dir := t.TempDir()
+	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatalf("permanent error should be absorbed, got %v", err)
+	}
 	if !r.uploadEnabled() {
 		t.Errorf("4xx (not 404) should not disable uploads")
+	}
+	if r.pendingCount() != 0 {
+		t.Errorf("rejected batch should be dropped")
+	}
+}
+
+func TestFlushUploads_TransientErrorKeepsBacklog(t *testing.T) {
+	allowTempDirs(t)
+	up := &fakeUploader{err: errors.New("status 503")}
+	dir := t.TempDir()
+	r := newTestResolver(t, up, gitRepoAnswers(dir))
+	r.resolveAndShip(context.Background(), dir)
+	if err := r.flushUploads(context.Background()); err == nil {
+		t.Fatal("expected transient error to surface")
+	}
+	if !r.uploadEnabled() || r.pendingCount() != 1 {
+		t.Fatalf("enabled=%v pending=%d, want true/1", r.uploadEnabled(), r.pendingCount())
+	}
+	up.mu.Lock()
+	up.err = nil
+	up.mu.Unlock()
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.pendingCount() != 0 {
+		t.Errorf("backlog not drained on recovery")
+	}
+}
+
+func TestFlushUploads_BatchSizeCap(t *testing.T) {
+	up := &fakeUploader{}
+	r := newTestResolver(t, up, fakeGit{})
+	const n = 2*MaxGitContextBatch + 200
+	for i := 0; i < n; i++ {
+		r.queueUpload(GitContextEntry{
+			RootPath: fmt.Sprintf("/home/u/code/repo-%04d", i),
+			Kind:     KindTouchedPath,
+		})
+	}
+	// A full batch wakes the upload loop without waiting for the ticker.
+	select {
+	case <-r.flushNow:
+	default:
+		t.Errorf("expected flushNow signal once %d entries were pending", MaxGitContextBatch)
+	}
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sizes := up.batchSizes()
+	if len(sizes) != 3 || sizes[0] != MaxGitContextBatch || sizes[1] != MaxGitContextBatch || sizes[2] != 200 {
+		t.Fatalf("batch sizes = %v, want [500 500 200]", sizes)
+	}
+	for _, sz := range sizes {
+		if sz > MaxGitContextBatch {
+			t.Errorf("batch of %d exceeds contract max", sz)
+		}
+	}
+	if len(up.seen()) != n {
+		t.Errorf("sent %d entries, want %d", len(up.seen()), n)
+	}
+}
+
+func TestQueueUpload_DedupesByKindAndRoot(t *testing.T) {
+	up := &fakeUploader{}
+	r := newTestResolver(t, up, fakeGit{})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "a"})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd, Commit: "b"})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindTouchedPath, Commit: "b"})
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := up.seen()
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2 (one per kind)", len(got))
+	}
+	for _, e := range got {
+		if e.Commit != "b" {
+			t.Errorf("stale entry shipped: %+v", e)
+		}
+	}
+}
+
+func TestQueueUpload_NoopWhenUploadDisabled(t *testing.T) {
+	r := newTestResolver(t, nil, fakeGit{})
+	r.queueUpload(GitContextEntry{RootPath: "/r", Kind: KindCwd})
+	if r.pendingCount() != 0 {
+		t.Errorf("local-only resolver must not buffer uploads")
+	}
+}
+
+func TestEnqueue_OldResolverVersionIsStale(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	r := newTestResolver(t, &fakeUploader{}, fakeGit{})
+	dir := t.TempDir()
+	r.state.put(r.cwdHash(dir), CwdContextEntry{
+		Cwd:             dir,
+		CwdHash:         r.cwdHash(dir),
+		Exists:          true,
+		IsGitRepo:       true,
+		CapturedAt:      now.Add(-time.Minute),
+		ResolverVersion: 1,
+	})
+	r.Enqueue(dir)
+	if got := drainQueue(r, 2); len(got) != 1 {
+		t.Fatalf("v1 state entry must re-resolve after upgrade, got %v", got)
 	}
 }
 
