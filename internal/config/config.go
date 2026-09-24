@@ -207,11 +207,12 @@ func defaults() *Config {
 			TTLHours:        6,
 			BackfillMinutes: 15,
 			GitTimeoutS:     5,
-			// UploadEnabled stays false by default until the
-			// /api/telemetry/cwd-context endpoint lands on Neura
-			// (NEURA-646 followup). Resolver still runs locally to
-			// keep cwd state warm; just doesn't ship.
-			UploadEnabled: false,
+			// Ships resolved git contexts to POST
+			// /api/telemetry/git-context. Safe to default on: an older
+			// backend answers 404 and the resolver pauses upload with
+			// back-off (1h doubling to 24h), keeping the backlog, and
+			// resumes on its own once the route exists.
+			UploadEnabled: true,
 			StatePath:     filepath.Join(userStateDir(), "code-telemetry", "cwd-context.json"),
 		},
 		Conductor: ConductorConfig{

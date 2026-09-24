@@ -138,7 +138,12 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		log,
 	)
 	if cfg.CwdResolver.Enabled {
-		resolver, err := buildResolver(cfg, log, up, srcs)
+		resolver, err := buildResolver(cfg, log, up, srcs, func() string {
+			if p := d.deviceID.Load(); p != nil {
+				return *p
+			}
+			return ""
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -229,7 +234,7 @@ func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Cli
 	})
 }
 
-func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source) (*cwdresolver.Resolver, error) {
+func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source, deviceID func() string) (*cwdresolver.Resolver, error) {
 	roots := make([]string, 0, len(srcs))
 	for _, s := range srcs {
 		if s.Root != "" {
@@ -249,6 +254,12 @@ func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, sr
 		Uploader:        up,
 		Logger:          log,
 		TranscriptRoots: roots,
+		// Same hostname the device registers under (empty -> os.Hostname
+		// in both places), so the server can join a context to the
+		// session's device.
+		Hostname:       cfg.Hostname,
+		UploadInterval: cfg.UploadInterval,
+		DeviceID:       deviceID,
 	})
 }
 
@@ -674,12 +685,11 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 	buf = buf[:cut+1]
 
 	// Hand the freshly-read bytes to the cwd resolver before we ship —
-	// this is the inline trigger that catches cwds while their dirs are
-	// still likely to exist on disk. Even though the resolver no longer
-	// uploads (server endpoint pending), the local state file still
-	// powers future server-side enrichment when NEURA-646 lands.
+	// this is the inline trigger that catches cwds and touched file paths
+	// while their dirs are still likely to exist on disk. The resolver
+	// batches the resolved git contexts to /api/telemetry/git-context.
 	if d.resolver != nil {
-		d.resolver.Observe(buf)
+		d.resolver.ObserveFile(path, buf)
 	}
 
 	tool, ok := toolFromSourceName(src.Name)

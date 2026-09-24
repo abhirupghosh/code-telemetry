@@ -87,7 +87,9 @@ func TestProbeGit_RegularRepo(t *testing.T) {
 	if entry.IsWorktree {
 		t.Errorf("expected IsWorktree=false in plain repo, got true")
 	}
-	if entry.RemoteURL != "git@github.com:abhirupghosh/pepper.git" {
+	// The scp-form user ("git@") is userinfo and is stripped before the
+	// remote is persisted or uploaded.
+	if entry.RemoteURL != "github.com:abhirupghosh/pepper.git" {
 		t.Errorf("RemoteURL = %q", entry.RemoteURL)
 	}
 	if entry.RepoSlug != "abhirupghosh/pepper" {
@@ -161,12 +163,40 @@ func TestProbeGit_Worktree(t *testing.T) {
 	if entry.Branch != "feature" {
 		t.Errorf("Branch = %q, want feature", entry.Branch)
 	}
-	// MainRepoPath should resolve to a path containing the main worktree dir.
-	if !strings.Contains(filepath.Clean(entry.MainRepoPath), filepath.Base(main)) &&
-		filepath.Clean(entry.MainRepoPath) != filepath.Clean(main) {
-		// not a hard failure — different git versions return different
-		// flavors of "main repo". Just log.
-		t.Logf("MainRepoPath = %q (main = %q)", entry.MainRepoPath, main)
+	// MainRepoPath is the main checkout's toplevel (parent of the common
+	// .git dir); RootPath is the worktree's own toplevel.
+	realMain, _ := filepath.EvalSymlinks(main)
+	if got, _ := filepath.EvalSymlinks(entry.MainRepoPath); got != realMain {
+		t.Errorf("MainRepoPath = %q, want %q", entry.MainRepoPath, main)
+	}
+	realWt, _ := filepath.EvalSymlinks(wt)
+	if got, _ := filepath.EvalSymlinks(entry.RootPath); got != realWt {
+		t.Errorf("RootPath = %q, want %q", entry.RootPath, wt)
+	}
+}
+
+func TestProbeGit_SubdirResolvesToplevel(t *testing.T) {
+	if !hasGit(t) {
+		t.Skip("git not installed")
+	}
+	allowTempDirs(t)
+	repo := t.TempDir()
+	gitInit(t, repo, "init", "-b", "main")
+	gitInit(t, repo, "commit", "--allow-empty", "-m", "init")
+	sub := filepath.Join(repo, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := CwdContextEntry{Cwd: sub}
+	probeGit(context.Background(), realGit{}, 5*time.Second, sub, &entry)
+	if !entry.IsGitRepo {
+		t.Fatal("expected IsGitRepo=true")
+	}
+	if entry.IsWorktree {
+		t.Errorf("a subdirectory of a plain checkout is not a worktree")
+	}
+	if entry.RootPath != repo {
+		t.Errorf("RootPath = %q, want %q", entry.RootPath, repo)
 	}
 }
 

@@ -1,6 +1,8 @@
 package uploader
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -350,16 +352,175 @@ func TestUploadEventBatch_HonorsRetryAfter(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Graceful-degrade stubs (NEURA-646 / NEURA-647 endpoints not yet live)
+// UploadGitContext (contract v1) + conductor graceful-degrade stub
 // -----------------------------------------------------------------------
 
-func TestUploadCwdContext_ReturnsEndpointNotFoundError(t *testing.T) {
+func goldenGitContextEntry() cwdresolver.GitContextEntry {
+	return cwdresolver.GitContextEntry{
+		RootPath:        "/home/dev/code/neura-frontend",
+		ObservedPath:    "/home/dev/code/neura-frontend/app/page.tsx",
+		Kind:            cwdresolver.KindTouchedPath,
+		RemoteURL:       "https://github.com/abhirupghosh/neura-frontend.git",
+		Branch:          "main",
+		Commit:          "0123abcd",
+		IsWorktree:      false,
+		MainRepoPath:    "",
+		CapturedAt:      time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC),
+		ResolverVersion: cwdresolver.ResolverVersion,
+	}
+}
+
+// TestUploadGitContext_GoldenPayload pins the request body byte-for-byte to
+// the git-context contract v1 example: field names, field order, empty
+// strings and false present (no omitempty), RFC 3339 captured_at, and the
+// resolver_version the daemon ships.
+func TestUploadGitContext_GoldenPayload(t *testing.T) {
 	t.Parallel()
-	c := New("http://example.invalid", "sk", 5*time.Second)
-	err := c.UploadCwdContext(context.Background(), cwdresolver.CwdContextEntry{})
+	srv, rec := newRecordingServer(t, http.StatusOK, `{"accepted":1,"unchanged":0,"rejected":0}`)
+	c := New(srv.URL, "sk-test", 5*time.Second)
+
+	err := c.UploadGitContext(context.Background(), "dev-1", "devbox-1",
+		[]cwdresolver.GitContextEntry{goldenGitContextEntry()})
+	if err != nil {
+		t.Fatalf("UploadGitContext: %v", err)
+	}
+	if rec.Len() != 1 {
+		t.Fatalf("requests = %d, want 1", rec.Len())
+	}
+	got := rec.Get(0)
+	if got.method != http.MethodPost || got.path != "/api/telemetry/git-context" {
+		t.Fatalf("got %s %s", got.method, got.path)
+	}
+	if auth := got.headers.Get("Authorization"); auth != "Bearer sk-test" {
+		t.Errorf("Authorization = %q", auth)
+	}
+	body := got.body
+	if got.headers.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(zr)
+	}
+	const want = `{"device_id":"dev-1","hostname":"devbox-1","entries":[` +
+		`{"root_path":"/home/dev/code/neura-frontend",` +
+		`"observed_path":"/home/dev/code/neura-frontend/app/page.tsx",` +
+		`"kind":"touched_path",` +
+		`"remote_url":"https://github.com/abhirupghosh/neura-frontend.git",` +
+		`"branch":"main","commit":"0123abcd","is_worktree":false,"main_repo_path":"",` +
+		`"captured_at":"2026-09-24T12:00:00Z","resolver_version":2}]}`
+	if string(body) != want {
+		t.Errorf("payload mismatch\n got: %s\nwant: %s", body, want)
+	}
+}
+
+func TestUploadGitContext_EmptyDeviceIDStillSent(t *testing.T) {
+	t.Parallel()
+	srv, rec := newRecordingServer(t, http.StatusOK, `{"accepted":1}`)
+	c := New(srv.URL, "sk", 5*time.Second)
+	if err := c.UploadGitContext(context.Background(), "", "box",
+		[]cwdresolver.GitContextEntry{goldenGitContextEntry()}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(rec.Get(0).body, []byte(`{"device_id":"","hostname":"box",`)) {
+		t.Errorf("body = %s", rec.Get(0).body)
+	}
+}
+
+func TestUploadGitContext_404IsEndpointNotFound(t *testing.T) {
+	t.Parallel()
+	srv, _ := newRecordingServer(t, http.StatusNotFound, `{"detail":"Not Found"}`)
+	c := New(srv.URL, "sk", 5*time.Second)
+	err := c.UploadGitContext(context.Background(), "d", "h",
+		[]cwdresolver.GitContextEntry{goldenGitContextEntry()})
 	var enf cwdresolver.EndpointNotFoundError
 	if !errors.As(err, &enf) {
 		t.Fatalf("expected cwdresolver.EndpointNotFoundError, got %T: %v", err, err)
+	}
+	if enf.URL != srv.URL+"/api/telemetry/git-context" {
+		t.Errorf("URL = %q", enf.URL)
+	}
+}
+
+func TestUploadGitContext_StatusClassification(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		status    int
+		permanent bool
+	}{
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, false},
+		{http.StatusRequestEntityTooLarge, true},
+		{http.StatusUnprocessableEntity, true},
+	}
+	for _, tc := range cases {
+		srv, rec := newRecordingServer(t, tc.status, `{"error":"x"}`)
+		c := New(srv.URL, "sk", 5*time.Second)
+		err := c.UploadGitContext(context.Background(), "d", "h",
+			[]cwdresolver.GitContextEntry{goldenGitContextEntry()})
+		if err == nil {
+			t.Fatalf("status %d: expected error", tc.status)
+		}
+		var perm cwdresolver.PermanentUploadError
+		if got := errors.As(err, &perm); got != tc.permanent {
+			t.Errorf("status %d: permanent = %v, want %v (err %v)", tc.status, got, tc.permanent, err)
+		}
+		var enf cwdresolver.EndpointNotFoundError
+		if errors.As(err, &enf) {
+			t.Errorf("status %d: must not map to EndpointNotFoundError", tc.status)
+		}
+		if rec.Len() != 1 {
+			t.Errorf("status %d: %d requests, want 1 (4xx is not retried)", tc.status, rec.Len())
+		}
+	}
+}
+
+func TestUploadGitContext_5xxRetriedWithBackoff(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, `{"accepted":1,"unchanged":0,"rejected":0}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "sk", 5*time.Second)
+	c.SetRetryConfig(RetryConfig{MaxAttempts: 5, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond})
+	if err := c.UploadGitContext(context.Background(), "d", "h",
+		[]cwdresolver.GitContextEntry{goldenGitContextEntry()}); err != nil {
+		t.Fatalf("expected success after retries, got %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Errorf("calls = %d, want 3", got)
+	}
+}
+
+func TestUploadGitContext_RefusesOversizedBatch(t *testing.T) {
+	t.Parallel()
+	srv, rec := newRecordingServer(t, http.StatusOK, `{}`)
+	c := New(srv.URL, "sk", 5*time.Second)
+	entries := make([]cwdresolver.GitContextEntry, cwdresolver.MaxGitContextBatch+1)
+	err := c.UploadGitContext(context.Background(), "d", "h", entries)
+	var perm cwdresolver.PermanentUploadError
+	if !errors.As(err, &perm) {
+		t.Fatalf("expected PermanentUploadError, got %v", err)
+	}
+	if rec.Len() != 0 {
+		t.Errorf("oversized batch must not be sent")
+	}
+}
+
+func TestUploadGitContext_EmptyIsNoop(t *testing.T) {
+	t.Parallel()
+	srv, rec := newRecordingServer(t, http.StatusOK, `{}`)
+	c := New(srv.URL, "sk", 5*time.Second)
+	if err := c.UploadGitContext(context.Background(), "d", "h", nil); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Len() != 0 {
+		t.Errorf("empty batch must not be sent")
 	}
 }
 

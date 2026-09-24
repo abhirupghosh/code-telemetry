@@ -40,6 +40,28 @@ RestartSec=10s
 # numbers ever drift apart again.
 MemoryHigh=512M
 MemoryMax=768M
+
+# Go soft memory limit, strictly below MemoryHigh=.
+#
+# Without it the Go GC only paces on GOGC=100 (the heap may grow to 2x the
+# live set) and never looks at the cgroup. On 2026-09-24 a host with 12.6k
+# transcripts (including 310 MB Codex rollouts) reached 612 MB RSS against
+# MemoryHigh=512M even though the flush buffer is capped at 64 MiB. The
+# allocation was transient garbage from the cwdresolver backfill walk. The
+# kernel throttled the whole process, 24 goroutines sat in "GC assist wait",
+# and health.json could not even report "stalled".
+#
+# With GOMEMLIMIT the runtime collects harder as the heap approaches
+# 400 MiB, so transient garbage is reclaimed before the cgroup throttles.
+# 400 MiB sits above the projected steady-state peak (~256 MiB, see
+# DefaultMaxBufferedBytes) so normal operation never GC-thrashes. It also
+# leaves 112 MiB under MemoryHigh for what GOMEMLIMIT does not count: the
+# binary's text, cgroup-charged page cache from reading transcripts, and
+# freed heap pages the runtime has not yet returned to the OS. If the live
+# heap ever truly exceeds the limit, Go's GC CPU limiter caps GC at about
+# 50% CPU instead of spiralling. internal/config's
+# TestGoMemLimitSitsBetweenPeakAndMemoryHigh fails if this drifts.
+Environment=GOMEMLIMIT=400MiB
 LimitNOFILE=8192
 Nice=10
 IOSchedulingClass=idle
@@ -66,13 +88,39 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=tmpfs
 
-# Read-only inputs: transcript sources + config.
+# Read-only view of the whole home directory, for the git-context resolver.
+#
+# The daemon runs `git -C <dir> rev-parse ...` against every session cwd and
+# every file a tool call touched, to learn which repo (toplevel, origin,
+# branch, commit) a session worked in. Those clones live anywhere under
+# $HOME (~/code, ~/src, ~/work, worktrees, ...). Under the bare tmpfs they
+# were all invisible, every cwd resolved to "does not exist", and no session
+# could be attributed to a repo. The daemon only reads (git rev-parse /
+# git config --get; no index refresh, no fetch), so read-only is enough —
+# it can still write nothing under $HOME except the two BindPaths below.
+#
+# Ordering: systemd applies these mounts sorted by path depth, not by the
+# order of the directives, so the read-only %h bind is mounted first and the
+# deeper read-write binds for state/cache are layered on top of it and win.
+# ProtectHome=tmpfs is kept so /root and other users' homes stay hidden.
+BindReadOnlyPaths=%h
+
+# Read-only inputs: transcript sources + config. Already covered by the %h
+# bind above; kept explicit so dropping that line never loses them.
 BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
 
 # Read-write outputs: durable state DB + cache. These dirs MUST exist before
 # the unit starts (scripts/install.sh creates them); otherwise the bind mount
 # fails and the unit refuses to start.
 BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
+
+# The read-only %h view above exists so git can see clones. It must not also
+# expose credentials to a process that parses transcript text and runs git:
+# hide the usual secret stores entirely. The leading '-' makes each entry
+# optional, so a missing directory does not fail the unit.
+InaccessiblePaths=-%h/.ssh -%h/.aws -%h/.gnupg -%h/.azure -%h/.kube -%h/.docker
+InaccessiblePaths=-%h/.config/gh -%h/.config/gcloud -%h/.password-store
+InaccessiblePaths=-%h/.netrc -%h/.git-credentials -%h/.pgpass
 
 # ProtectSystem=strict makes /usr, /boot, /etc read-only; keep the runtime dir
 # (%t = $XDG_RUNTIME_DIR) writable in case the daemon ever needs a socket there.

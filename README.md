@@ -13,11 +13,11 @@ Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`,
 `~/.codex/logs_2.sqlite`, then ships new bytes / rows / snapshots to
 Neura with byte-offset idempotency. Heavy provider dirs (`tool-results`,
 `terminal`, `compaction*`, `file-history`, caches) are never walked.
-Also extracts each agent's `cwd` from every transcript line, resolves
-it to git context (remote, repo, branch, commit, worktree flag) **while
-the directory still exists on disk**, and uploads the resolved entry to
-the cwd-context endpoint. See `docs/cwd-context-endpoint.md` for the
-wire contract.
+Also extracts each agent's `cwd` and every file path its tool calls
+read or edit, resolves them to git context (toplevel, remote, branch,
+commit, worktree flag) **while the directory still exists on disk**,
+and uploads the resolved entries in batches to the git-context
+endpoint. See `docs/git-context-endpoint.md` for the wire contract.
 
 New on-disk files from a provider go on that source's `ExtraBasenames`
 (example: Grok `prompt_context.json`). The daemon maps the JSON to a
@@ -53,8 +53,8 @@ list.
                                     |   cwdresolver.Observe  |
                                     |   -> git probe         |
                                     |   -> uploader          |
-                                    |      .UploadCwdContext |
-                                    |      (POST /cwd-context)
+                                    |      .UploadGitContext |
+                                    |      (POST /git-context)
                                     +------------------------+
                                               |
                                               v
@@ -224,11 +224,12 @@ This is expected — the path hash is `sha256(path)`, not a session-stable
 id. The server should dedupe by `(session_id, offset_start, offset_end)`,
 not by path hash.
 
-**cwd-context uploads are 404'ing.**
-Expected during the staged rollout: the resolver downgrades to
-local-only mode the first time it sees a 404 from
-`/api/telemetry/cwd-context`. Re-enable later with a daemon restart
-once the backend lands.
+**git-context uploads are 404'ing.**
+The backend predates the endpoint (or the route is not deployed yet). On a
+404 from `/api/telemetry/git-context` the resolver pauses upload for an
+hour, doubling per consecutive 404 up to 24h, and keeps its backlog. No
+restart is needed once the backend lands. Contexts the server has not
+acknowledged are also re-queued from local state on every start.
 
 **State got corrupted (won't parse on startup).**
 Delete `~/.local/state/code-telemetry/state.json` and restart. The
