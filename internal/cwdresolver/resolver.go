@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -63,6 +64,13 @@ const (
 // MaxGitContextBatch is the contract's per-request entry ceiling. The server
 // answers 413 {"error":"too_many_entries"} above it.
 const MaxGitContextBatch = 500
+
+// MaxGitContextBatchBytes caps the encoded size of one batch's entries. The
+// contract's body limit is 1 MiB (of decompressed JSON, so gzip does not
+// help); 768 KiB of entries leaves ample room for the envelope. With typical
+// paths 500 entries are ~250 KiB, but 500 entries with multi-KiB paths are
+// not, and a 413 used to drop the whole batch.
+const MaxGitContextBatchBytes = 768 << 10
 
 // uploadPauseMin / uploadPauseMax bound the pause after a 404 from the
 // git-context endpoint (old backend, or the route not deployed yet). The
@@ -721,6 +729,9 @@ func (r *Resolver) pendingCount() int {
 func (r *Resolver) flushUploads(ctx context.Context) error {
 	r.uploadMu.Lock()
 	defer r.uploadMu.Unlock()
+	// limit shrinks when the server answers 413 for a multi-entry batch:
+	// the batch is split, not dropped.
+	limit := MaxGitContextBatch
 	for {
 		if !r.uploadConfigured() {
 			r.clearPending()
@@ -729,7 +740,7 @@ func (r *Resolver) flushUploads(ctx context.Context) error {
 		if r.uploadPaused() {
 			return nil
 		}
-		keys, batch := r.nextBatch()
+		keys, batch := r.nextBatch(limit, MaxGitContextBatchBytes)
 		if len(batch) == 0 {
 			return nil
 		}
@@ -751,6 +762,11 @@ func (r *Resolver) flushUploads(ctx context.Context) error {
 			return nil
 		}
 		var permanent permanentUploadError
+		if errors.As(err, &permanent) && permanent.Status == http.StatusRequestEntityTooLarge && len(batch) > 1 {
+			limit = len(batch) / 2
+			r.log.Warn("cwdresolver: git-context batch too large, splitting", "entries", len(batch), "next", limit)
+			continue
+		}
 		if errors.As(err, &permanent) {
 			r.log.Warn("cwdresolver: git-context batch rejected (dropped)", "entries", len(batch), "err", err)
 			r.removeSent(keys, batch)
@@ -760,9 +776,11 @@ func (r *Resolver) flushUploads(ctx context.Context) error {
 	}
 }
 
-// nextBatch copies up to MaxGitContextBatch pending entries, in key order
-// so batches are deterministic.
-func (r *Resolver) nextBatch() ([]string, []GitContextEntry) {
+// nextBatch copies pending entries in key order (so batches are
+// deterministic) until maxEntries entries or maxBytes of encoded entries.
+// The first entry is always taken, so an oversized single entry is still
+// attempted (and dropped on a 413) instead of wedging the backlog.
+func (r *Resolver) nextBatch(maxEntries, maxBytes int) ([]string, []GitContextEntry) {
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
 	if len(r.pending) == 0 {
@@ -773,14 +791,35 @@ func (r *Resolver) nextBatch() ([]string, []GitContextEntry) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if len(keys) > MaxGitContextBatch {
-		keys = keys[:MaxGitContextBatch]
+	if maxEntries < 1 {
+		maxEntries = 1
 	}
-	batch := make([]GitContextEntry, len(keys))
-	for i, k := range keys {
-		batch[i] = r.pending[k]
+	outKeys := make([]string, 0, min(len(keys), maxEntries))
+	batch := make([]GitContextEntry, 0, cap(outKeys))
+	size := 0
+	for _, k := range keys {
+		if len(batch) >= maxEntries {
+			break
+		}
+		e := r.pending[k]
+		n := encodedSize(e) + 1 // + separating comma
+		if len(batch) > 0 && size+n > maxBytes {
+			break
+		}
+		size += n
+		outKeys = append(outKeys, k)
+		batch = append(batch, e)
 	}
-	return keys, batch
+	return outKeys, batch
+}
+
+// encodedSize is the length of e's JSON encoding.
+func encodedSize(e GitContextEntry) int {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return 0
+	}
+	return len(b)
 }
 
 // removeSent drops acknowledged slots from the backlog and marks the state
@@ -1142,6 +1181,3 @@ func (r *Resolver) snapshot() []CwdContextEntry {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Cwd < entries[j].Cwd })
 	return entries
 }
-
-// ensure encoding/json import is used (in state.go we marshal entries).
-var _ = json.Marshal

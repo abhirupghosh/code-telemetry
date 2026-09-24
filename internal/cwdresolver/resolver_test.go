@@ -2,6 +2,7 @@ package cwdresolver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -891,5 +892,99 @@ func TestEnqueue_FullQueueDoesNotSuppressRetry(t *testing.T) {
 	r.EnqueueTouched(p)
 	if r.touchHot.seen(p) {
 		t.Errorf("dropped touched path must not be hot-marked")
+	}
+}
+
+// bodyLimitUploader enforces the contract's real limits the way the server
+// does: 413 above 500 entries or above 1 MiB of (decompressed) JSON body.
+type bodyLimitUploader struct {
+	fakeUploader
+	maxBody    int
+	maxEntries int
+	rejected   int
+	largest    int
+}
+
+func (b *bodyLimitUploader) UploadGitContext(ctx context.Context, deviceID, hostname string, entries []GitContextEntry) error {
+	body, err := json.Marshal(struct {
+		DeviceID string            `json:"device_id"`
+		Hostname string            `json:"hostname"`
+		Entries  []GitContextEntry `json:"entries"`
+	}{deviceID, hostname, entries})
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if len(body) > b.maxBody || len(entries) > b.maxEntries {
+		b.rejected++
+		b.mu.Unlock()
+		return PermanentUploadError{Status: 413, Body: "too large"}
+	}
+	if len(body) > b.largest {
+		b.largest = len(body)
+	}
+	b.mu.Unlock()
+	return b.fakeUploader.UploadGitContext(ctx, deviceID, hostname, entries)
+}
+
+// TestFlushUploads_ByteBoundedBatches: 500 entries with long paths exceed
+// the 1 MiB body limit. They must be split by encoded size, never sent as
+// one oversized batch that the server 413s and the daemon drops.
+func TestFlushUploads_ByteBoundedBatches(t *testing.T) {
+	up := &bodyLimitUploader{maxBody: 1 << 20, maxEntries: MaxGitContextBatch}
+	r := newTestResolver(t, up, fakeGit{})
+	long := "/home/u/" + strings.Repeat("deeply/nested/", 90) // ~1.3 KiB
+	for i := 0; i < MaxGitContextBatch; i++ {
+		root := fmt.Sprintf("%srepo-%04d", long, i)
+		r.queueUpload(GitContextEntry{
+			RootPath: root, ObservedPath: root + "/" + strings.Repeat("f", 200) + ".go",
+			Kind: KindTouchedPath, RemoteURL: "https://github.com/o/r.git",
+		}, "")
+	}
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if up.rejected != 0 {
+		t.Errorf("%d batches hit 413", up.rejected)
+	}
+	if got := len(up.seen()); got != MaxGitContextBatch {
+		t.Fatalf("delivered %d of %d entries", got, MaxGitContextBatch)
+	}
+	if sizes := up.batchSizes(); len(sizes) < 2 {
+		t.Errorf("expected the batch to be split by size, got %v", sizes)
+	}
+	if up.largest > 1<<20 {
+		t.Errorf("largest body %d B exceeds 1 MiB", up.largest)
+	}
+	if r.pendingCount() != 0 {
+		t.Errorf("pending = %d after delivery", r.pendingCount())
+	}
+}
+
+// TestFlushUploads_413SplitsInsteadOfDropping: a server with a tighter limit
+// than the client assumes answers 413; the batch is halved until it fits
+// and nothing is lost. A single entry that still does not fit is dropped.
+func TestFlushUploads_413SplitsInsteadOfDropping(t *testing.T) {
+	up := &bodyLimitUploader{maxBody: 1 << 20, maxEntries: 60}
+	r := newTestResolver(t, up, fakeGit{})
+	for i := 0; i < 300; i++ {
+		r.queueUpload(GitContextEntry{RootPath: fmt.Sprintf("/r/%04d", i), Kind: KindCwd}, "")
+	}
+	if err := r.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(up.seen()); got != 300 {
+		t.Fatalf("delivered %d of 300 entries after 413 splits", got)
+	}
+
+	tiny := &bodyLimitUploader{maxBody: 10, maxEntries: MaxGitContextBatch}
+	r2 := newTestResolver(t, tiny, fakeGit{})
+	r2.queueUpload(GitContextEntry{RootPath: "/r/x", Kind: KindCwd}, "")
+	r2.queueUpload(GitContextEntry{RootPath: "/r/y", Kind: KindCwd}, "")
+	if err := r2.flushUploads(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r2.pendingCount() != 0 {
+		t.Errorf("unsendable single entries must be dropped, pending=%d", r2.pendingCount())
 	}
 }

@@ -95,7 +95,10 @@ Idempotent upsert keyed on `(user_id, hostname, root_path)`.
 | `429` / `5xx` | Retried with the uploader's exponential backoff; if still failing, kept for the next interval. |
 
 Batches are flushed every `upload_interval_seconds`, or immediately once 500
-entries are pending. The backlog is one slot per `(kind, root_path)`, newest
+entries are pending. A batch is at most 500 entries **and** at most 768 KiB
+of encoded entries, so it stays under the 1 MiB body limit even with long
+paths. A `413` for a multi-entry batch halves the batch and retries rather
+than dropping it; only a single entry that still gets a `413` is dropped. The backlog is one slot per `(kind, root_path)`, newest
 wins, capped at 5000.
 
 Delivery survives restarts: every resolved context carries an `uploaded`
