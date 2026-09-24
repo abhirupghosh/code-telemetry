@@ -40,6 +40,28 @@ RestartSec=10s
 # numbers ever drift apart again.
 MemoryHigh=512M
 MemoryMax=768M
+
+# Go soft memory limit, strictly below MemoryHigh=.
+#
+# Without it the Go GC only paces on GOGC=100 (the heap may grow to 2x the
+# live set) and never looks at the cgroup. On 2026-09-24 a host with 12.6k
+# transcripts (including 310 MB Codex rollouts) reached 612 MB RSS against
+# MemoryHigh=512M even though the flush buffer is capped at 64 MiB. The
+# allocation was transient garbage from the cwdresolver backfill walk. The
+# kernel throttled the whole process, 24 goroutines sat in "GC assist wait",
+# and health.json could not even report "stalled".
+#
+# With GOMEMLIMIT the runtime collects harder as the heap approaches
+# 400 MiB, so transient garbage is reclaimed before the cgroup throttles.
+# 400 MiB sits above the projected steady-state peak (~256 MiB, see
+# DefaultMaxBufferedBytes) so normal operation never GC-thrashes. It also
+# leaves 112 MiB under MemoryHigh for what GOMEMLIMIT does not count: the
+# binary's text, cgroup-charged page cache from reading transcripts, and
+# freed heap pages the runtime has not yet returned to the OS. If the live
+# heap ever truly exceeds the limit, Go's GC CPU limiter caps GC at about
+# 50% CPU instead of spiralling. internal/config's
+# TestGoMemLimitSitsBetweenPeakAndMemoryHigh fails if this drifts.
+Environment=GOMEMLIMIT=400MiB
 LimitNOFILE=8192
 Nice=10
 IOSchedulingClass=idle

@@ -122,6 +122,65 @@ func TestBufferCapFitsUnderUnitMemoryHigh(t *testing.T) {
 	}
 }
 
+// TestGoMemLimitSitsBetweenPeakAndMemoryHigh guards the unit's
+// Environment=GOMEMLIMIT=. It must sit:
+//
+//   - below MemoryHigh=, with at least minNonHeapHeadroom to spare for
+//     memory the Go limit does not see (binary text, cgroup-charged page
+//     cache, heap pages not yet returned to the OS). Otherwise the kernel
+//     throttles the process before the GC reacts, which is the 2026-09-24
+//     612 MB-vs-512M incident;
+//   - above the projected steady-state peak that
+//     TestBufferCapFitsUnderUnitMemoryHigh uses, so a full, healthy
+//     backlog never pushes the GC into continuous collection.
+func TestGoMemLimitSitsBetweenPeakAndMemoryHigh(t *testing.T) {
+	const (
+		peakMultiplier     = 3.0
+		baseRSSBytes       = 64 << 20
+		minNonHeapHeadroom = 64 << 20
+	)
+	limit := unitGoMemLimitBytes(t)
+	high := unitMemoryBytes(t, "MemoryHigh")
+	if limit+minNonHeapHeadroom > high {
+		t.Fatalf("GOMEMLIMIT=%d B leaves %d B under MemoryHigh=%d B; need >= %d B for non-heap RSS",
+			limit, high-limit, high, int64(minNonHeapHeadroom))
+	}
+	projectedPeak := int64(float64(DefaultMaxBufferedBytes)*peakMultiplier) + baseRSSBytes
+	if limit <= projectedPeak {
+		t.Fatalf("GOMEMLIMIT=%d B must exceed the projected steady-state peak %d B or the GC thrashes",
+			limit, projectedPeak)
+	}
+}
+
+var goMemLimitDirective = regexp.MustCompile(`(?m)^\s*Environment\s*=\s*"?GOMEMLIMIT=(\d+)(B|KiB|MiB|GiB)?"?\s*$`)
+
+// unitGoMemLimitBytes parses Environment=GOMEMLIMIT=<n>[B|KiB|MiB|GiB] from
+// the shipped unit (Go's own suffix set).
+func unitGoMemLimitBytes(t *testing.T) int64 {
+	t.Helper()
+	data, err := os.ReadFile(unitPath(t))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	m := goMemLimitDirective.FindStringSubmatch(string(data))
+	if m == nil {
+		t.Fatal("Environment=GOMEMLIMIT= not found in unit; the Go heap must be capped below MemoryHigh=")
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil {
+		t.Fatalf("parse GOMEMLIMIT=%q: %v", m[1], err)
+	}
+	switch m[2] {
+	case "KiB":
+		n <<= 10
+	case "MiB":
+		n <<= 20
+	case "GiB":
+		n <<= 30
+	}
+	return n
+}
+
 // TestUnitStartLimitIntervalIsInUnitSection: systemd 255 rejects
 // StartLimitIntervalSec= under [Service] ("Unknown key name ... in
 // section 'Service', ignoring"), silently disabling the crash-loop
