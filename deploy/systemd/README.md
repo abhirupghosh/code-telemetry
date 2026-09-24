@@ -66,13 +66,61 @@ The unit applies a deliberately conservative set of restrictions:
 | Knob | Why |
 |---|---|
 | `Restart=on-failure` + `RestartSec=10s` | Recovers from transient failures without thrashing. |
-| `StartLimitBurst=5` + `StartLimitIntervalSec=120` | Stops a crash loop from spinning forever; systemd backs off after 5 failures in 2 min. |
-| `MemoryHigh=200M` / `MemoryMax=400M` | The daemon should sit well under 50 MB; these are upper-bound guardrails. |
+| `StartLimitBurst=5` + `StartLimitIntervalSec=120` (in **`[Unit]`**) | Stops a crash loop from spinning forever; systemd backs off after 5 failures in 2 min. These are unit-scoped directives — under `[Service]`, systemd 255 logs `Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring` and the limit never applies. |
+| `MemoryHigh=512M` / `MemoryMax=768M` | Must sit **above** the daemon's own backlog ceiling (`max_buffered_bytes`, 64 MiB by default ≈ 250 MiB projected peak RSS). If the app-level cap were higher, the kernel would throttle the process before the daemon could shed — see "Memory ceilings" below. |
 | `LimitNOFILE=8192` | Plenty for tailing dozens of transcript files concurrently. |
 | `ProtectSystem=strict` + `ProtectHome=tmpfs` + `Bind(ReadOnly)?Paths=...` | See "Sandboxing model" below. |
 | `NoNewPrivileges=true` | Cannot gain privileges via setuid binaries. |
 | `PrivateTmp=true` | Private `/tmp` namespace. |
 | `EnvironmentFile=-...` (leading `-`) | Env file is optional — daemon starts even if it's missing. |
+
+## Memory ceilings
+
+Two ceilings govern the daemon's memory, and they have to be read together:
+
+| Ceiling | Where | Effect |
+|---|---|---|
+| `max_buffered_bytes` / `max_buffered_events` | `~/.config/code-telemetry/config.json` | The daemon's own backpressure threshold. When the flush buffer would exceed it, the incoming push is shed and the watcher re-parses that byte range on its next tick. No data loss — just delayed delivery. |
+| `MemoryHigh=` / `MemoryMax=` | this unit | The cgroup ceiling. Past `MemoryHigh` the kernel throttles the process; past `MemoryMax` it is OOM-killed. |
+
+**The app-level cap must sit comfortably below `MemoryHigh`.** If it doesn't,
+the kernel starts throttling before the daemon ever sheds: the drain goroutine
+stalls, the buffer never empties, and the process parks in `futex_wait` with
+`flush_failures: 0` and `status: "ok"` in `health.json`. That is the
+2026-09-24 devbox-1 failure — silent for 19 days.
+
+The shipped defaults (64 MiB cap, 512M/768M unit) leave roughly 2x headroom
+over the projected peak RSS. The arithmetic is documented on
+`config.DefaultMaxBufferedBytes`, and
+`internal/config.TestBufferCapFitsUnderUnitMemoryHigh` parses this unit file
+and fails the build if the two ever drift apart again.
+
+If you raise `max_buffered_bytes`, raise `MemoryHigh=` / `MemoryMax=` in the
+same change (a drop-in at
+`~/.config/systemd/user/code-telemetry.service.d/memory.conf` works too):
+
+```ini
+[Service]
+MemoryHigh=1536M
+MemoryMax=2048M
+```
+
+## Is it stalled?
+
+```sh
+cat ~/.local/state/code-telemetry/health.json
+```
+
+`updated_at` is a heartbeat — the drain loop rewrites it every flush interval
+even when there is nothing to ship. Read it like this:
+
+- `updated_at` is stale (older than a few flush intervals) → the drain
+  goroutine is gone. Restart the unit and check the journal.
+- `status: "stalled"` → the loop is alive but nothing has shipped for
+  `12 x upload_interval_seconds` while events are buffered. `last_error` says
+  why. Usually a dead network, an expired token, or memory pressure.
+- `status: "degraded"` → the last upload failed but retries are still running.
+- `status: "ok"` → shipping normally (or idle with an empty buffer).
 
 ## Sandboxing model
 

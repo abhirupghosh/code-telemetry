@@ -147,6 +147,8 @@ else
   "neura_base_url": "${neura_url}",
   "upload_interval_seconds": 5,
   "max_batch_bytes": 4194304,
+  "max_buffered_bytes": 67108864,
+  "max_buffered_events": 100000,
   "http_timeout_seconds": 30,
   "snapshot_interval_seconds": 86400,
   "cwd_resolver": {
@@ -189,7 +191,14 @@ log "==> installing systemd user unit"
 install -m 0644 "$REPO_ROOT/deploy/systemd/code-telemetry.service" "$UNIT_PATH"
 
 if command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
-  if systemctl --user daemon-reload && systemctl --user enable --now code-telemetry.service 2>/dev/null; then
+  # `enable --now` is a no-op for a service that is ALREADY running, which
+  # means an upgrade would keep the old unit's settings (e.g. the old
+  # MemoryHigh=) until the next manual restart. Enable, then restart
+  # explicitly — `restart` also starts an inactive unit, so this covers the
+  # fresh-install case too.
+  if systemctl --user daemon-reload &&
+    systemctl --user enable code-telemetry.service 2>/dev/null &&
+    systemctl --user restart code-telemetry.service 2>/dev/null; then
     log ""
     log "==> service status"
     systemctl --user --no-pager status code-telemetry.service || true

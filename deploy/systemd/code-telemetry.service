@@ -4,20 +4,42 @@ Documentation=https://github.com/abhirupghosh/code-telemetry
 After=network-online.target
 Wants=network-online.target
 
+# Crash-loop backoff window: at most 5 starts per 120s, then systemd gives up.
+#
+# These are UNIT-scoped directives (systemd.unit(5)), not [Service] ones.
+# Under [Service], systemd 255 logs "Unknown key name 'StartLimitIntervalSec'
+# in section 'Service', ignoring" and drops the limit on the floor — which is
+# how this unit ran for months with no effective rate limit at all.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/code-telemetry
 
 # Restart policy: small bursts of failures are forgiven, sustained failure stops.
+# StartLimitBurst= / StartLimitIntervalSec= live in [Unit] above.
 Restart=on-failure
 RestartSec=10s
-StartLimitBurst=5
-StartLimitIntervalSec=120
 
-# Resource ceilings. The daemon is mostly idle; these are belt + suspenders so a
-# runaway upload or backfill loop can't eat the laptop.
-MemoryHigh=200M
-MemoryMax=400M
+# Resource ceilings.
+#
+# These MUST sit above the daemon's own backlog ceiling
+# (config.DefaultMaxBufferedBytes, 64 MiB accounted ≈ 250 MiB projected peak
+# RSS once the accounting undercount, Go's GOGC=100 heap headroom and base RSS
+# are folded in). When the app-level cap sits ABOVE MemoryHigh= the kernel
+# starts throttling the process before the daemon ever sheds — the drain
+# goroutine stalls, the queue never empties, and the daemon goes silent with
+# flush_failures=0 and status="ok". That is exactly what happened on
+# devbox-1 (2026-09-24): silent for 19 days under the old 200M ceiling.
+#
+# 512M/768M leaves >2x headroom over the projected peak, so the daemon always
+# reaches its own shed-and-re-parse path (graceful, no data loss) instead of a
+# cgroup throttle (silent wedge). internal/config's
+# TestBufferCapFitsUnderUnitMemoryHigh parses this file and fails if the two
+# numbers ever drift apart again.
+MemoryHigh=512M
+MemoryMax=768M
 LimitNOFILE=8192
 Nice=10
 IOSchedulingClass=idle
