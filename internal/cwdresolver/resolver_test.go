@@ -678,3 +678,67 @@ func drainQueue(r *Resolver, max int) []string {
 	}
 	return out
 }
+
+// TestHotCache_OrderStaysBounded is the regression guard for the unbounded
+// order slice: a key that expires and is re-marked used to be appended again
+// without its stale position ever being removed, so a daemon re-observing
+// the same few thousand paths every backfill grew order forever.
+func TestHotCache_OrderStaysBounded(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	h := newHotCache(10_000, time.Hour, func() time.Time { return now })
+	const keys = 2000
+	for cycle := 0; cycle < 7*24*4; cycle++ { // a week of 15-minute backfills
+		now = now.Add(15 * time.Minute)
+		for i := 0; i < keys; i++ {
+			k := fmt.Sprintf("/home/u/code/repo/file-%04d.go", i)
+			if !h.seen(k) {
+				h.mark(k)
+			}
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.stamps) != keys {
+		t.Fatalf("stamps = %d, want %d", len(h.stamps), keys)
+	}
+	if len(h.order) > 2*len(h.stamps)+64 {
+		t.Fatalf("order grew to %d for %d live keys", len(h.order), len(h.stamps))
+	}
+}
+
+// TestHotCache_CompactKeepsNewestPosition: after compaction a re-marked key
+// sits at its latest position, so eviction still drops the oldest first.
+func TestHotCache_CompactKeepsNewestPosition(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	h := newHotCache(100, time.Hour, func() time.Time { return now })
+	h.mark("a")
+	h.mark("b")
+	h.forget("a")
+	h.mark("a")
+	h.mu.Lock()
+	h.compact()
+	got := append([]string(nil), h.order...)
+	h.mu.Unlock()
+	if strings.Join(got, ",") != "b,a" {
+		t.Fatalf("order after compact = %v, want [b a]", got)
+	}
+}
+
+// TestEnqueue_FullQueueDoesNotSuppressRetry: a cwd or touched path dropped
+// because the queue was full must not stay hot-marked, or it is suppressed
+// for an hour without ever having been resolved.
+func TestEnqueue_FullQueueDoesNotSuppressRetry(t *testing.T) {
+	r := newTestResolver(t, &fakeUploader{}, fakeGit{})
+	r.queueCh = make(chan string) // unbuffered, no reader: always full
+	r.touchCh = make(chan string)
+	dir := t.TempDir()
+	r.Enqueue(dir)
+	if r.hot.seen(dir) {
+		t.Errorf("dropped cwd must not be hot-marked")
+	}
+	p := filepath.Join(dir, "x.go")
+	r.EnqueueTouched(p)
+	if r.touchHot.seen(p) {
+		t.Errorf("dropped touched path must not be hot-marked")
+	}
+}

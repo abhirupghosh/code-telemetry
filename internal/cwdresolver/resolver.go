@@ -410,7 +410,9 @@ func (r *Resolver) Enqueue(cwd string) {
 	select {
 	case r.queueCh <- cwd:
 	default:
-		// Queue full — log and drop; backfill will retry.
+		// Queue full — drop, and un-mark so the next sighting (or the next
+		// backfill) retries instead of being suppressed for hotCacheTTL.
+		r.hot.forget(cwd)
 		r.log.Debug("cwdresolver: queue full, dropping", "cwd", cwd)
 	}
 }
@@ -430,6 +432,8 @@ func (r *Resolver) EnqueueTouched(path string) {
 	select {
 	case r.touchCh <- p:
 	default:
+		// Un-mark: a path that was never resolved must not be suppressed.
+		r.touchHot.forget(p)
 		r.log.Debug("cwdresolver: touch queue full, dropping", "path", p)
 	}
 }
@@ -877,6 +881,11 @@ func unescapeJSONString(s string) string {
 
 // --- internal hot cache (small LRU-ish set keyed by cwd).
 
+// hotCache is a bounded "seen within ttl" set. order records insertion order
+// for eviction; it may hold stale duplicates (a key that expired and was
+// re-marked appears twice), so it is compacted whenever it outgrows the live
+// set — otherwise a long-lived daemon that keeps re-marking the same keys
+// after each expiry grows order without bound.
 type hotCache struct {
 	mu     sync.Mutex
 	cap    int
@@ -918,6 +927,7 @@ func (h *hotCache) mark(cwd string) {
 	}
 	h.stamps[cwd] = h.now()
 	if len(h.stamps) > h.cap {
+		h.compact()
 		// Evict oldest ~10% to amortize.
 		drop := len(h.order) / 10
 		if drop < 1 {
@@ -927,7 +937,33 @@ func (h *hotCache) mark(cwd string) {
 			delete(h.stamps, k)
 		}
 		h.order = append([]string(nil), h.order[drop:]...)
+		return
 	}
+	if len(h.order) > 2*len(h.stamps)+64 {
+		h.compact()
+	}
+}
+
+// compact rewrites order to hold each live key exactly once, at its most
+// recent position. Caller holds mu.
+func (h *hotCache) compact() {
+	keep := make([]string, 0, len(h.stamps))
+	seen := make(map[string]struct{}, len(h.stamps))
+	for i := len(h.order) - 1; i >= 0; i-- {
+		k := h.order[i]
+		if _, live := h.stamps[k]; !live {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		keep = append(keep, k)
+	}
+	for i, j := 0, len(keep)-1; i < j; i, j = i+1, j-1 {
+		keep[i], keep[j] = keep[j], keep[i]
+	}
+	h.order = keep
 }
 
 // --- snapshot helper used by tests as well
