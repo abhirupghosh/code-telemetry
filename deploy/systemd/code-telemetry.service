@@ -114,6 +114,14 @@ BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
 # fails and the unit refuses to start.
 BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
 
+# The read-only %h view above exists so git can see clones. It must not also
+# expose credentials to a process that parses transcript text and runs git:
+# hide the usual secret stores entirely. The leading '-' makes each entry
+# optional, so a missing directory does not fail the unit.
+InaccessiblePaths=-%h/.ssh -%h/.aws -%h/.gnupg -%h/.azure -%h/.kube -%h/.docker
+InaccessiblePaths=-%h/.config/gh -%h/.config/gcloud -%h/.password-store
+InaccessiblePaths=-%h/.netrc -%h/.git-credentials -%h/.pgpass
+
 # ProtectSystem=strict makes /usr, /boot, /etc read-only; keep the runtime dir
 # (%t = $XDG_RUNTIME_DIR) writable in case the daemon ever needs a socket there.
 ReadWritePaths=%t
