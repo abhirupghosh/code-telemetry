@@ -66,7 +66,25 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=tmpfs
 
-# Read-only inputs: transcript sources + config.
+# Read-only view of the whole home directory, for the git-context resolver.
+#
+# The daemon runs `git -C <dir> rev-parse ...` against every session cwd and
+# every file a tool call touched, to learn which repo (toplevel, origin,
+# branch, commit) a session worked in. Those clones live anywhere under
+# $HOME (~/code, ~/src, ~/work, worktrees, ...). Under the bare tmpfs they
+# were all invisible, every cwd resolved to "does not exist", and no session
+# could be attributed to a repo. The daemon only reads (git rev-parse /
+# git config --get; no index refresh, no fetch), so read-only is enough —
+# it can still write nothing under $HOME except the two BindPaths below.
+#
+# Ordering: systemd applies these mounts sorted by path depth, not by the
+# order of the directives, so the read-only %h bind is mounted first and the
+# deeper read-write binds for state/cache are layered on top of it and win.
+# ProtectHome=tmpfs is kept so /root and other users' homes stay hidden.
+BindReadOnlyPaths=%h
+
+# Read-only inputs: transcript sources + config. Already covered by the %h
+# bind above; kept explicit so dropping that line never loses them.
 BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
 
 # Read-write outputs: durable state DB + cache. These dirs MUST exist before
