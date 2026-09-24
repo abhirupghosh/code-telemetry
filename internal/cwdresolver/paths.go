@@ -168,6 +168,12 @@ func touchedDir(path string) (string, bool) {
 // so the second file in any directory of a repo costs a map lookup, and a
 // sibling directory's walk stops at the first cached ancestor.
 //
+// The walk runs over the PHYSICAL path (symlinks resolved), because that is
+// what git discovers from: with ~/outer/vendor -> /srv/other/src, a file in
+// vendor/ belongs to /srv/other, not to ~/outer. The cache is keyed by
+// physical directory; lookup maps the answer back into the caller's
+// (logical) namespace when a logical ancestor resolves to the root.
+//
 // Reusing a cached ancestor's answer is sound because every directory
 // between the start and that ancestor was stat'd on this walk and had no
 // .git — so a nested repo, submodule, or linked worktree checked out inside
@@ -189,13 +195,32 @@ func newDirRootCache(capacity int, ttl time.Duration, now func() time.Time) *dir
 	return &dirRootCache{cap: capacity, ttl: ttl, now: now, m: map[string]dirRoot{}}
 }
 
+// lookup returns the repo root for dir, or "". The result is in dir's
+// namespace when a logical ancestor of dir resolves to the physical root
+// (~/code/app for ~/code -> /data/code), else the physical root itself (a
+// symlink into the middle of another repo has no logical equivalent).
 func (c *dirRootCache) lookup(dir string) string {
+	dir = filepath.Clean(dir)
+	phys, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	phys = filepath.Clean(phys)
+	root := c.physicalRoot(phys)
+	if root == "" || phys == dir {
+		return root
+	}
+	return logicalAncestor(dir, root)
+}
+
+// physicalRoot is the cached stat-only walk over an already-resolved path.
+func (c *dirRootCache) physicalRoot(dir string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	var visited []string
 	root := ""
-	d := filepath.Clean(dir)
+	d := dir
 	for {
 		if e, ok := c.m[d]; ok && now.Sub(e.at) < c.ttl {
 			root = e.root
@@ -219,6 +244,21 @@ func (c *dirRootCache) lookup(dir string) string {
 		c.m[v] = dirRoot{root: root, at: now}
 	}
 	return root
+}
+
+// logicalAncestor returns the deepest ancestor of dir (inclusive) whose
+// resolved path is physRoot, or physRoot when none is.
+func logicalAncestor(dir, physRoot string) string {
+	for d := dir; ; {
+		if r, err := filepath.EvalSymlinks(d); err == nil && filepath.Clean(r) == physRoot {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return physRoot
+		}
+		d = parent
+	}
 }
 
 // logicalRoot maps git's --show-toplevel answer back into the namespace of

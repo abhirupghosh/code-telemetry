@@ -189,6 +189,7 @@ func TestResolveAndShip_UploadsAndPersists(t *testing.T) {
 	// by safeToProbe before probeGit ever calls the fake git runner.
 	allowTempDirs(t)
 	dir := t.TempDir()
+	mkGitDir(t, dir)
 	r := newTestResolver(t, up, fakeGit{answers: map[string]string{
 		"rev-parse --is-inside-work-tree": "true",
 		"rev-parse --show-toplevel":       dir,
@@ -256,6 +257,7 @@ func TestResolveAndShip_CwdInSubdirSendsToplevel(t *testing.T) {
 	up := &fakeUploader{}
 	allowTempDirs(t)
 	root := t.TempDir()
+	mkGitDir(t, root)
 	sub := filepath.Join(root, "pkg", "api")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -274,6 +276,15 @@ func TestResolveAndShip_CwdInSubdirSendsToplevel(t *testing.T) {
 	}
 }
 
+// mkGitDir makes dir look like a repo toplevel to the stat-only discovery
+// probeGit runs before trusting a (fake) git's answers.
+func mkGitDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // gitRepoAnswers is a fakeGit config for a resolvable repo at root.
 func gitRepoAnswers(root string) fakeGit {
 	return fakeGit{answers: map[string]string{
@@ -286,6 +297,7 @@ func TestFlushUploads_404DisablesForProcessLifetime(t *testing.T) {
 	allowTempDirs(t)
 	up := &fakeUploader{err: EndpointNotFoundError{URL: "x"}}
 	dir := t.TempDir()
+	mkGitDir(t, dir)
 	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
 	if err := r.flushUploads(context.Background()); err != nil {
@@ -315,6 +327,7 @@ func TestFlushUploads_PermanentErrorDropsBatchButStaysEnabled(t *testing.T) {
 	allowTempDirs(t)
 	up := &fakeUploader{err: PermanentUploadError{Status: 422, Body: "nope"}}
 	dir := t.TempDir()
+	mkGitDir(t, dir)
 	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
 	if err := r.flushUploads(context.Background()); err != nil {
@@ -332,6 +345,7 @@ func TestFlushUploads_TransientErrorKeepsBacklog(t *testing.T) {
 	allowTempDirs(t)
 	up := &fakeUploader{err: errors.New("status 503")}
 	dir := t.TempDir()
+	mkGitDir(t, dir)
 	r := newTestResolver(t, up, gitRepoAnswers(dir))
 	r.resolveAndShip(context.Background(), dir)
 	if err := r.flushUploads(context.Background()); err == nil {

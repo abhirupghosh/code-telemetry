@@ -256,10 +256,25 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 		entry.IsGitRepo = false
 		return
 	}
+	// git discovers the repo from the PHYSICAL cwd (getcwd after chdir), so
+	// find the .git it will use the same way: resolve symlinks first, then
+	// walk up. A lexical walk would, for ~/outer/vendor -> /srv/other/src,
+	// check ~/outer/.git while git reads /srv/other/.git.
+	phys, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		entry.IsGitRepo = false
+		return
+	}
+	phys = filepath.Clean(phys)
+	anc := findGitAncestor(phys)
+	if anc == "" {
+		entry.IsGitRepo = false
+		return
+	}
 	// safeToProbe only inspects <cwd>/.git. When cwd is a subdirectory, git
 	// discovers the repo from an ancestor — apply the same ownership guard
 	// to that ancestor so a planted .git higher up is not trusted either.
-	if anc := findGitAncestor(cwd); anc != "" && !samePath(anc, cwd) {
+	if !samePath(anc, phys) {
 		if err := safeToProbe(anc); err != nil {
 			entry.IsGitRepo = false
 			return
@@ -270,13 +285,23 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 		entry.IsGitRepo = false
 		return
 	}
-	entry.IsGitRepo = true
 
 	// The git toplevel is what the server keys a context on (root_path).
 	// A cwd deep inside a repo resolves to the repo root, not itself.
-	if top, err := g.run(ctx, timeout, cwd, "rev-parse", "--show-toplevel"); err == nil && top != "" {
-		entry.RootPath = logicalRoot(cwd, top)
+	//
+	// It must be the directory holding the .git we found. Repo-local config
+	// can move the work tree anywhere (core.worktree=/home): a downloaded
+	// archive with such a .git would otherwise make the daemon report
+	// root_path=/home, and the server would attribute every $HOME session to
+	// that archive's remote. Linked worktrees and submodules keep their .git
+	// file at their own toplevel, so normal layouts pass.
+	top, err := g.run(ctx, timeout, cwd, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" || !physicallySame(top, anc) {
+		entry.IsGitRepo = false
+		return
 	}
+	entry.IsGitRepo = true
+	entry.RootPath = logicalRoot(cwd, top)
 
 	// Run the remaining probes from the toplevel: relative --git-dir /
 	// --git-common-dir output is then relative to a known directory on
@@ -318,6 +343,21 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 	if commit, err := g.run(ctx, timeout, cwd, "rev-parse", "HEAD"); err == nil && commit != "" {
 		entry.Commit = commit
 	}
+}
+
+// physicallySame reports whether a and b name the same directory once
+// symlinks are resolved (git prints physical paths; on macOS a temp dir's
+// /var is /private/var). Unresolvable paths are never the same.
+func physicallySame(a, b string) bool {
+	ra, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		return false
+	}
+	rb, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(ra) == filepath.Clean(rb)
 }
 
 // samePath compares two paths after lexical cleaning. Good enough for the

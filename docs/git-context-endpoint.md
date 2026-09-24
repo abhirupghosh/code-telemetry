@@ -62,7 +62,12 @@ probed with git at most once per `cwd_resolver.ttl_hours`.
   daemon never sends more than 500.
 - `root_path`: absolute path of the git toplevel. When the observed path sits
   under a symlink (`~/code -> /data/code`), the daemon reports the toplevel in
-  the observed (logical) namespace so it prefixes the session cwd.
+  the observed (logical) namespace so it prefixes the session cwd. The repo
+  itself is discovered from the physical path (what git uses), so a symlink
+  into the middle of another repo reports that repo's physical toplevel.
+  The daemon only sends a toplevel that is the directory holding the `.git`
+  it found; a repo whose config redirects the work tree (`core.worktree`)
+  elsewhere is not sent.
 - `observed_path`: the cwd or file that triggered resolution. Informational.
 - `is_worktree` / `main_repo_path`: from `git rev-parse --git-common-dir`;
   `main_repo_path` is the main checkout's toplevel when `is_worktree`.

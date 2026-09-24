@@ -392,6 +392,7 @@ func TestStripUserinfo(t *testing.T) {
 func TestProbeGit_StripsRemoteUserinfo(t *testing.T) {
 	allowTempDirs(t)
 	dir := t.TempDir()
+	mkGitDir(t, dir)
 	entry := CwdContextEntry{Cwd: dir}
 	probeGit(context.Background(), fakeGit{answers: map[string]string{
 		"rev-parse --is-inside-work-tree": "true",
