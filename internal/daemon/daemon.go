@@ -110,12 +110,22 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	if cfg.StatePath != "" {
 		healthPath = filepath.Join(filepath.Dir(cfg.StatePath), "health.json")
 	}
+	// Stall window: N x the configured upload interval. A queue holding
+	// events with nothing shipped for that long is reported as "stalled"
+	// in health.json instead of quietly reading "ok".
+	stallAfter := time.Duration(queueStallFlushMultiplier) * cfg.UploadInterval
+	if stallAfter <= 0 {
+		stallAfter = queueDefaultStallAfter
+	}
 	d.queue = newFlushQueue(
 		flushQueueConfig{
-			FlushInterval:    cfg.FlushInterval,
-			MaxBatchBytes:    cfg.MaxBatchBytes,
-			MinFlushInterval: 800 * time.Millisecond,
-			HealthPath:       healthPath,
+			FlushInterval:     cfg.FlushInterval,
+			MaxBatchBytes:     cfg.MaxBatchBytes,
+			MaxBufferedBytes:  cfg.MaxBufferedBytes,
+			MaxBufferedEvents: cfg.MaxBufferedEvents,
+			MinFlushInterval:  800 * time.Millisecond,
+			StallAfter:        stallAfter,
+			HealthPath:        healthPath,
 		},
 		up,
 		store,

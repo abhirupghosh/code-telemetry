@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/parser"
 	"github.com/abhirupghosh/code-telemetry/internal/state"
 	"github.com/abhirupghosh/code-telemetry/internal/uploader"
@@ -756,5 +759,244 @@ func TestFlushQueue_PushWaitBlocksUntilSpace(t *testing.T) {
 	}
 	if got := q.pendingCount(); got != 1 {
 		t.Fatalf("pending=%d want 1 (second file now buffered)", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Stall detection (2026-09-24 devbox-1 incident)
+// ---------------------------------------------------------------------------
+
+// healthSnapshot is the decoded shape of health.json, narrowed to the
+// fields the stall tests assert on.
+type healthSnapshot struct {
+	Status         string `json:"status"`
+	BufferedEvents int    `json:"buffered_events"`
+	FlushFailures  uint64 `json:"flush_failures"`
+	LastError      string `json:"last_error"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+func readHealth(t *testing.T, path string) healthSnapshot {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read health.json: %v", err)
+	}
+	var h healthSnapshot
+	if err := json.Unmarshal(data, &h); err != nil {
+		t.Fatalf("decode health.json (%s): %v", data, err)
+	}
+	return h
+}
+
+// newHealthQueue returns a queue writing health.json into a temp dir,
+// along with that path.
+func newHealthQueue(t *testing.T, cfg flushQueueConfig, sink batchSink, store stateStore) (*flushQueue, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "health.json")
+	cfg.HealthPath = path
+	return newTestQueue(t, cfg, sink, store), path
+}
+
+// TestFlushQueue_HealthReportsStalledWhenNothingShips is the core
+// regression test for the incident: the daemon wedged with a full
+// buffer, never attempted another upload, and therefore left
+// flush_failures at 0 and status at "ok" for 19 days. A queue holding
+// events with no successful flush inside the stall window must report
+// "stalled" with an explanatory last_error EVEN when no upload has ever
+// failed.
+func TestFlushQueue_HealthReportsStalledWhenNothingShips(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: time.Hour, // never ticks during the test
+		StallAfter:    time.Minute,
+	}, sink, store)
+
+	q.Push([]eventEnvelope{makeEnvelope("claude", "/f", 1, 100, 10, "s", "k1")})
+
+	// Nothing has shipped and nothing has failed; the only signal is
+	// "events are buffered and the clock keeps running." Rewind the
+	// anchor instead of sleeping so the test stays deterministic.
+	q.mu.Lock()
+	q.startedAt = time.Now().Add(-10 * time.Minute)
+	q.mu.Unlock()
+
+	q.writeHealth()
+	h := readHealth(t, healthPath)
+	if h.Status != "stalled" {
+		t.Fatalf("status=%q want %q", h.Status, "stalled")
+	}
+	if h.FlushFailures != 0 {
+		t.Fatalf("flush_failures=%d want 0 (nothing was ever attempted)", h.FlushFailures)
+	}
+	if h.LastError == "" {
+		t.Fatal("last_error must explain the stall, got empty")
+	}
+	if !strings.Contains(h.LastError, "no successful flush") {
+		t.Fatalf("last_error=%q should say why", h.LastError)
+	}
+	if h.BufferedEvents != 1 {
+		t.Fatalf("buffered_events=%d want 1", h.BufferedEvents)
+	}
+}
+
+// An idle daemon with an empty buffer is healthy no matter how long it
+// has been since the last upload — there is nothing to ship.
+func TestFlushQueue_HealthStaysOKWhenNothingBuffered(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: time.Hour,
+		StallAfter:    time.Minute,
+	}, sink, store)
+
+	q.mu.Lock()
+	q.startedAt = time.Now().Add(-10 * time.Minute)
+	q.mu.Unlock()
+
+	q.writeHealth()
+	if h := readHealth(t, healthPath); h.Status != "ok" {
+		t.Fatalf("status=%q want %q (buffer is empty)", h.Status, "ok")
+	}
+}
+
+// A failing upload is "degraded" while it is still inside the stall
+// window, and escalates to "stalled" once the window is exceeded — the
+// escalation is what distinguishes "retrying" from "not getting through".
+func TestFlushQueue_HealthEscalatesDegradedToStalled(t *testing.T) {
+	sink := &fakeSink{}
+	sink.errEvery = errors.New("server down")
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: time.Hour,
+		StallAfter:    time.Minute,
+	}, sink, store)
+
+	q.Push([]eventEnvelope{makeEnvelope("claude", "/f", 1, 100, 10, "s", "k1")})
+	if err := q.drainOnce(context.Background()); err == nil {
+		t.Fatal("drainOnce should have surfaced the sink error")
+	}
+
+	h := readHealth(t, healthPath)
+	if h.Status != "degraded" {
+		t.Fatalf("status=%q want %q right after a failure", h.Status, "degraded")
+	}
+	if h.FlushFailures != 1 {
+		t.Fatalf("flush_failures=%d want 1", h.FlushFailures)
+	}
+
+	q.mu.Lock()
+	q.startedAt = time.Now().Add(-10 * time.Minute)
+	q.mu.Unlock()
+	q.writeHealth()
+
+	h = readHealth(t, healthPath)
+	if h.Status != "stalled" {
+		t.Fatalf("status=%q want %q past the stall window", h.Status, "stalled")
+	}
+	if !strings.Contains(h.LastError, "server down") {
+		t.Fatalf("last_error=%q should still carry the upload error", h.LastError)
+	}
+}
+
+// Once a batch ships, the stall clock resets and status returns to "ok".
+func TestFlushQueue_HealthRecoversAfterSuccessfulShip(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: time.Hour,
+		StallAfter:    time.Minute,
+	}, sink, store)
+
+	q.Push([]eventEnvelope{makeEnvelope("claude", "/f", 1, 100, 10, "s", "k1")})
+	q.mu.Lock()
+	q.startedAt = time.Now().Add(-10 * time.Minute)
+	q.mu.Unlock()
+	q.writeHealth()
+	if h := readHealth(t, healthPath); h.Status != "stalled" {
+		t.Fatalf("precondition: status=%q want stalled", h.Status)
+	}
+
+	if err := q.drainOnce(context.Background()); err != nil {
+		t.Fatalf("drainOnce: %v", err)
+	}
+	h := readHealth(t, healthPath)
+	if h.Status != "ok" {
+		t.Fatalf("status=%q want %q after a successful ship", h.Status, "ok")
+	}
+	if h.LastError != "" {
+		t.Fatalf("last_error=%q want empty after recovery", h.LastError)
+	}
+}
+
+// StallAfter=0 disables the check entirely (used by tests and by any
+// caller that doesn't wire an upload interval).
+func TestFlushQueue_HealthStallCheckDisabledWhenZero(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: time.Hour,
+	}, sink, store)
+
+	q.Push([]eventEnvelope{makeEnvelope("claude", "/f", 1, 100, 10, "s", "k1")})
+	q.mu.Lock()
+	q.startedAt = time.Now().Add(-10 * time.Minute)
+	q.mu.Unlock()
+	q.writeHealth()
+
+	if h := readHealth(t, healthPath); h.Status != "ok" {
+		t.Fatalf("status=%q want %q when StallAfter is 0", h.Status, "ok")
+	}
+}
+
+// The drain loop must refresh health.json on every tick even when there
+// is nothing to send. A frozen updated_at is then unambiguous: the drain
+// goroutine itself is gone. Before this change health.json was only
+// written from a drain that had work, so the file silently went stale.
+func TestFlushQueue_HealthHeartbeatsOnEmptyTicks(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q, healthPath := newHealthQueue(t, flushQueueConfig{
+		FlushInterval: 10 * time.Millisecond,
+		StallAfter:    time.Minute,
+	}, sink, store)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go q.Run(ctx)
+	defer func() {
+		cancel()
+		<-q.drainDone
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(healthPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("health.json was never written by an empty tick")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h := readHealth(t, healthPath); h.Status != "ok" || h.UpdatedAt == "" {
+		t.Fatalf("heartbeat snapshot looks wrong: %+v", h)
+	}
+}
+
+// The queue's fallback caps must be the same numbers the config package
+// documents and sizes against the unit's MemoryHigh=. If they drift, a
+// daemon constructed without explicit caps silently gets a different
+// (possibly cgroup-exceeding) ceiling than the one that was justified.
+func TestFlushQueue_DefaultCapsMatchConfigDefaults(t *testing.T) {
+	sink := &fakeSink{}
+	store := newTempStore(t)
+	q := newTestQueue(t, flushQueueConfig{}, sink, store)
+
+	if q.cfg.MaxBufferedBytes != config.DefaultMaxBufferedBytes {
+		t.Fatalf("MaxBufferedBytes=%d want %d", q.cfg.MaxBufferedBytes, config.DefaultMaxBufferedBytes)
+	}
+	if q.cfg.MaxBufferedEvents != config.DefaultMaxBufferedEvents {
+		t.Fatalf("MaxBufferedEvents=%d want %d", q.cfg.MaxBufferedEvents, config.DefaultMaxBufferedEvents)
 	}
 }

@@ -121,6 +121,8 @@ cat > ~/.config/code-telemetry/config.json <<'EOF'
   "neura_base_url": "https://api.neura.abhirupghosh.com",
   "upload_interval_seconds": 5,
   "max_batch_bytes": 4194304,
+  "max_buffered_bytes": 67108864,
+  "max_buffered_events": 100000,
   "http_timeout_seconds": 30,
   "snapshot_interval_seconds": 86400,
   "cwd_resolver": {
