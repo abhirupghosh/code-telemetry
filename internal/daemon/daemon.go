@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
@@ -37,6 +38,7 @@ type Daemon struct {
 	srcByDir map[string]sources.Source
 	resolver *cwdresolver.Resolver
 	conduct  *conductor.Reader
+	commits  *commitlog.Tailer
 
 	// deviceID is the canonical Neura device_id stamped on every event
 	// batch. Empty until RegisterDevice succeeds; the server still
@@ -159,6 +161,19 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 			return nil, err
 		}
 		d.conduct = reader
+	}
+	if cfg.CommitLog.Enabled && cfg.CommitLog.Path != "" {
+		tailer, err := commitlog.New(commitlog.Config{
+			Path:         cfg.CommitLog.Path,
+			PollInterval: time.Duration(cfg.CommitLog.PollSeconds) * time.Second,
+			Uploader:     up,
+			Store:        store,
+			Logger:       log,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.commits = tailer
 	}
 	return d, nil
 }
@@ -336,6 +351,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 			defer d.wg.Done()
 			if err := d.conduct.Start(ctx); err != nil {
 				d.log.Warn("conductor reader exited", "err", err)
+			}
+		}()
+	}
+
+	if d.commits != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			if err := d.commits.Start(ctx); err != nil {
+				d.log.Warn("commit log tailer exited", "err", err)
 			}
 		}()
 	}

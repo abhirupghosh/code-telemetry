@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
@@ -610,5 +611,73 @@ func TestRetryAfter_OnNumericString_IsExactlyThatManySeconds(t *testing.T) {
 	}
 	if d != 7*time.Second {
 		t.Errorf("got %v want 7s", d)
+	}
+}
+
+func goldenCommit() commitlog.Commit {
+	branch, cwd, sess := "main", "/home/u/code/r", "sess-1"
+	return commitlog.Commit{
+		SHA:         "0123456789abcdef0123456789abcdef01234567",
+		RemoteURL:   "git@github.com:abhirupghosh/r.git",
+		Branch:      &branch,
+		Cwd:         &cwd,
+		CommittedAt: "2026-09-25T10:00:00Z",
+		Tool:        "claude",
+		SessionID:   &sess,
+	}
+}
+
+func TestUploadCommits_GoldenPayload(t *testing.T) {
+	t.Parallel()
+	srv, rec := newRecordingServer(t, http.StatusOK, `{"accepted":1,"rejected":0}`)
+	c := New(srv.URL, "sk-test", 5*time.Second)
+	if err := c.UploadCommits(context.Background(), []commitlog.Commit{goldenCommit()}); err != nil {
+		t.Fatal(err)
+	}
+	got := rec.Get(0)
+	if got.path != "/api/telemetry/commits" || got.headers.Get("Authorization") != "Bearer sk-test" {
+		t.Fatalf("got %s auth=%q", got.path, got.headers.Get("Authorization"))
+	}
+	body := got.body
+	if got.headers.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(zr)
+	}
+	const want = `{"commits":[{"sha":"0123456789abcdef0123456789abcdef01234567",` +
+		`"remote_url":"git@github.com:abhirupghosh/r.git","branch":"main","cwd":"/home/u/code/r",` +
+		`"committed_at":"2026-09-25T10:00:00Z","tool":"claude","session_id":"sess-1"}]}`
+	if string(body) != want {
+		t.Fatalf("body:\n got %s\nwant %s", body, want)
+	}
+}
+
+func TestUploadCommits_ErrorMapping(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		code      int
+		notFound  bool
+		permanent bool
+	}{
+		{http.StatusNotFound, true, false},
+		{http.StatusUnprocessableEntity, false, true},
+		{http.StatusUnauthorized, false, false},
+		{http.StatusServiceUnavailable, false, false},
+	}
+	for _, tc := range cases {
+		srv, _ := newRecordingServer(t, tc.code, `{}`)
+		c := New(srv.URL, "sk", 5*time.Second)
+		c.SetRetryConfig(RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond})
+		err := c.UploadCommits(context.Background(), []commitlog.Commit{goldenCommit()})
+		if err == nil {
+			t.Fatalf("%d: want error", tc.code)
+		}
+		var nf commitlog.EndpointNotFoundError
+		var perm commitlog.PermanentUploadError
+		if errors.As(err, &nf) != tc.notFound || errors.As(err, &perm) != tc.permanent {
+			t.Fatalf("%d: got %T %v", tc.code, err, err)
+		}
 	}
 }

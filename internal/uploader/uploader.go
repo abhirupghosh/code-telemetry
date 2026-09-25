@@ -8,6 +8,8 @@
 //   - POST /api/telemetry/git-context       — UploadGitContext (contract v1;
 //     a 404 from an older backend maps to cwdresolver.EndpointNotFoundError
 //     and the resolver degrades to local-only)
+//   - POST /api/telemetry/commits           — UploadCommits (git_commit
+//     records from the agent-skills post-commit hook; see internal/commitlog)
 //
 // The conductor reader's endpoint is NOT yet implemented server-side:
 // UploadConductorSessionMeta intentionally returns EndpointNotFoundError
@@ -33,6 +35,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
@@ -531,6 +534,49 @@ func (c *Client) UploadGitContext(ctx context.Context, deviceID, hostname string
 			return err
 		case se.Code >= 400 && se.Code < 500 && se.Code != http.StatusTooManyRequests:
 			return cwdresolver.PermanentUploadError{Status: se.Code, Body: se.Body}
+		}
+	}
+	return err
+}
+
+// CommitBatchRequest matches POST /api/telemetry/commits.
+type CommitBatchRequest struct {
+	Commits []commitlog.Commit `json:"commits"`
+}
+
+// CommitBatchResponse mirrors the server's 200 body.
+type CommitBatchResponse struct {
+	Accepted int `json:"accepted"`
+	Rejected int `json:"rejected"`
+}
+
+// UploadCommits ships one batch of commits to POST /api/telemetry/commits.
+// Error mapping (the commitlog tailer keys off these types):
+//
+//   - 404 -> commitlog.EndpointNotFoundError: route not deployed, pause.
+//   - 401/403 -> plain error: keep the offset, retry next poll.
+//   - other 4xx -> commitlog.PermanentUploadError: skip this batch.
+//   - 429/5xx (incl. the server's 503 "commit repo not available") ->
+//     already retried with backoff by postJSON; plain error, retried later.
+func (c *Client) UploadCommits(ctx context.Context, commits []commitlog.Commit) error {
+	if len(commits) == 0 {
+		return nil
+	}
+	const path = "/api/telemetry/commits"
+	var out CommitBatchResponse
+	err := c.postJSON(ctx, path, CommitBatchRequest{Commits: commits}, &out)
+	if err == nil {
+		return nil
+	}
+	var se *StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.Code == http.StatusNotFound:
+			return commitlog.EndpointNotFoundError{URL: c.baseURL + path}
+		case se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden:
+			return err
+		case se.Code >= 400 && se.Code < 500 && se.Code != http.StatusTooManyRequests:
+			return commitlog.PermanentUploadError{Status: se.Code, Body: se.Body}
 		}
 	}
 	return err

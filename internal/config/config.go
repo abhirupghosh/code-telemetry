@@ -70,6 +70,10 @@ type Config struct {
 
 	Conductor ConductorConfig `json:"conductor"`
 
+	// CommitLog tails the agent-skills post-commit log and ships commits to
+	// POST /api/telemetry/commits (internal/commitlog).
+	CommitLog CommitLogConfig `json:"commit_log"`
+
 	// ExtraSources controls top-level append-only files tailed alongside
 	// the recursive Claude/Codex roots. Defaults are filled in by Load so
 	// existing configs continue to work; setting Disabled=true skips all
@@ -100,6 +104,15 @@ type ConductorConfig struct {
 	UploadEnabled       bool   `json:"upload_enabled"`
 	IncludeDiffComments bool   `json:"include_diff_comments"`
 	IncludeAttachments  bool   `json:"include_attachments"`
+}
+
+// CommitLogConfig controls the git commit log tailer. Enabled by default:
+// a missing log file is skipped, and an older backend's 404 pauses upload
+// with back-off without losing the offset.
+type CommitLogConfig struct {
+	Enabled     bool   `json:"enabled"`
+	Path        string `json:"path,omitempty"`
+	PollSeconds int    `json:"poll_seconds"`
 }
 
 // CwdResolverConfig controls the cwd → git context resolver. Defaults are
@@ -227,6 +240,11 @@ func defaults() *Config {
 			IncludeDiffComments: false,
 			StatePath:           filepath.Join(userStateDir(), "code-telemetry", "conductor.json"),
 		},
+		CommitLog: CommitLogConfig{
+			Enabled:     true,
+			Path:        filepath.Join(home, ".neura", "commit-log.jsonl"),
+			PollSeconds: 10,
+		},
 		ExtraSources: ExtraSourcesConfig{
 			ClaudeHistoryPath:     filepath.Join(home, ".claude", "history.jsonl"),
 			CodexHistoryPath:      filepath.Join(home, ".codex", "history.jsonl"),
@@ -280,6 +298,16 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("CWD_RESOLVER_STATE_PATH"); v != "" {
 		c.CwdResolver.StatePath = v
+	}
+
+	if v := os.Getenv("COMMIT_LOG_ENABLED"); v != "" {
+		c.CommitLog.Enabled = parseBoolDefault(v, c.CommitLog.Enabled)
+	}
+	if v := os.Getenv("COMMIT_LOG_PATH"); v != "" {
+		c.CommitLog.Path = v
+	} else if v := os.Getenv("NEURA_COMMIT_LOG"); v != "" {
+		// Same override the hook honours, so both sides agree on the file.
+		c.CommitLog.Path = v
 	}
 
 	if v := os.Getenv("CONDUCTOR_ENABLED"); v != "" {
