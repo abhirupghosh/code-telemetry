@@ -1,0 +1,6 @@
+{"type":"session_meta","timestamp":"2026-08-15T18:48:30Z","payload":{"id":"019e5a13-f513-7b93-a59c-8b45ddc74087"}}
+{"type":"thread_spawn_edge","payload":{"id":"child-1","parent_thread_id":"parent-1","thread_source":"subagent","status":"completed"}}
+{"type":"event_msg","timestamp":"2026-08-15T18:48:33Z","payload":{"type":"user_message","text":"hi"}}
+{"type":"response_item","timestamp":"2026-08-15T18:48:35Z","payload":{"type":"function_call","name":"shell","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"ok"}}
+{"type":"event_msg","timestamp":"2026-08-15T18:48:38Z","payload":{"type":"agent_message","text":"done"}}

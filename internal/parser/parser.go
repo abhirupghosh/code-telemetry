@@ -218,8 +218,8 @@ type claudeAttach struct {
 
 func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 	var (
-		events []Event
-		errs   []ParseError
+		pending []pendingEvent
+		errs    []ParseError
 	)
 	scan := newLineScanner(chunk)
 	for scan.Scan() {
@@ -261,13 +261,13 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 			et = classifyClaudeSidecar(line)
 		}
 
-		ts, err := parseClaudeTimestamp(env.Timestamp)
-		if err != nil {
-			// Keep the line anyway — missing timestamps are common on
-			// permission-mode / snapshots. Idempotency still holds via
-			// uuid/hash + unix-zero.
-			ts = time.Unix(0, 0).UTC()
-		}
+		// Keep the line even when the timestamp is missing or
+		// unparseable — subagent lifecycle rows
+		// ({"type":"started","agentId":…,"key":"v2:…"}) and
+		// permission-mode snapshots routinely lack one. The chunk-level
+		// carry-forward in finalizeEvents fills them in; see the NOTE
+		// there about idempotency-key stability.
+		ts, tsErr := parseClaudeTimestamp(env.Timestamp)
 		// Use the per-event uuid as intrinsic_id when present; fall back
 		// to a hash of the line so we still get a stable key. A missing
 		// uuid is unusual but observed on legacy transcripts.
@@ -281,19 +281,20 @@ func parseClaude(sessionID string, chunk []byte) ([]Event, []ParseError) {
 		if extSession == "" {
 			extSession = env.SessionID
 		}
-		events = append(events, Event{
-			ExternalSessionID: extSession,
-			Tool:              ToolClaude,
-			Type:              et,
-			OccurredAt:        ts,
-			IdempotencyKey:    MakeIdempotencyKey(extSession, et, ts, intrinsic),
-			Payload:           cloneBytes(line),
+		pending = append(pending, pendingEvent{
+			sessionID:  extSession,
+			tool:       ToolClaude,
+			etype:      et,
+			occurredAt: ts,
+			hasTime:    tsErr == nil,
+			intrinsic:  intrinsic,
+			payload:    cloneBytes(line),
 		})
 	}
 	if err := scan.Err(); err != nil {
 		errs = append(errs, ParseError{Tool: ToolClaude, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
-	return events, errs
+	return finalizeEvents(pending), errs
 }
 
 func classifyClaudeSidecar(line []byte) EventType {
@@ -316,9 +317,23 @@ func classifyClaudeSidecar(line []byte) EventType {
 // parseClaudeTimestamp accepts every Claude Code timestamp shape we've
 // observed: RFC3339 with or without nanoseconds (per-session JSONL) and
 // a unix-millis JSON number (the global ~/.claude/history.jsonl).
-// Returns a zero error for empty/null input so callers can distinguish
-// "missing" from "unparseable".
+// Returns a non-nil error for empty/null input so callers can
+// distinguish "missing" from "unparseable".
 func parseClaudeTimestamp(raw json.RawMessage) (time.Time, error) {
+	return parseJSONTimestamp(raw)
+}
+
+// parseJSONTimestamp decodes a JSON timestamp value in any shape the
+// three harnesses ship:
+//
+//	"2026-08-15T18:48:39.761Z"  RFC3339Nano string (Grok events.jsonl,
+//	                            Claude/Codex transcripts)
+//	"2026-08-15T18:48:39Z"      RFC3339 string
+//	1778652078288               unix number — seconds, millis, micros or
+//	                            nanos, discriminated by magnitude
+//
+// Shared by all three parsers so a new shape only has to be taught once.
+func parseJSONTimestamp(raw json.RawMessage) (time.Time, error) {
 	trim := bytes.TrimSpace(raw)
 	if len(trim) == 0 || bytes.Equal(trim, []byte("null")) {
 		return time.Time{}, fmt.Errorf("empty timestamp")
@@ -329,18 +344,149 @@ func parseClaudeTimestamp(raw json.RawMessage) (time.Time, error) {
 		if err := json.Unmarshal(trim, &s); err != nil {
 			return time.Time{}, err
 		}
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return t, nil
+		if s == "" {
+			return time.Time{}, fmt.Errorf("empty timestamp")
 		}
-		return time.Parse(time.RFC3339, s)
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.UTC(), nil
+		}
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return t.UTC(), nil
 	}
-	// JSON number shape: unix epoch in milliseconds. Claude's
-	// history.jsonl ships 13-digit timestamps (1778652078288).
-	var ms int64
-	if err := json.Unmarshal(trim, &ms); err != nil {
+	// JSON number shape.
+	var n int64
+	if err := json.Unmarshal(trim, &n); err != nil {
 		return time.Time{}, err
 	}
-	return time.UnixMilli(ms).UTC(), nil
+	return unixNumberToTime(n)
+}
+
+// unixNumberToTime maps a bare unix number onto a time by magnitude.
+// Claude's history.jsonl ships 13-digit millis (1778652078288); Grok's
+// updates.jsonl ships 10-digit seconds (1787880078). Zero is rejected:
+// it is indistinguishable from the epoch sentinel this fix exists to
+// remove, so it is treated as "no timestamp" and carried forward.
+func unixNumberToTime(n int64) (time.Time, error) {
+	abs := n
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs == 0:
+		return time.Time{}, fmt.Errorf("zero timestamp")
+	case abs < 1e11: // seconds   (through year 5138)
+		return time.Unix(n, 0).UTC(), nil
+	case abs < 1e14: // milliseconds
+		return time.UnixMilli(n).UTC(), nil
+	case abs < 1e17: // microseconds
+		return time.UnixMicro(n).UTC(), nil
+	default: // nanoseconds
+		return time.Unix(0, n).UTC(), nil
+	}
+}
+
+// ------------------------------------------------------------------
+// chunk-level timestamp carry-forward
+// ------------------------------------------------------------------
+
+// pendingEvent is a parsed line whose OccurredAt may still be
+// unresolved. The idempotency key is deliberately NOT computed yet: it
+// hashes occurred_at, so it can only be stamped once carry-forward has
+// settled the timestamp.
+type pendingEvent struct {
+	sessionID  string
+	tool       Tool
+	etype      EventType
+	occurredAt time.Time
+	hasTime    bool
+	intrinsic  string
+	payload    []byte
+}
+
+// epochSentinel is the "we genuinely have nothing" timestamp. Before
+// this helper existed each parser stamped it directly on any line
+// lacking a parseable timestamp, which is how 1,404,607 of 13.4M prod
+// events ended up at 1970-01-01T00:00:00Z.
+var epochSentinel = time.Unix(0, 0).UTC()
+
+// finalizeEvents resolves missing timestamps within a chunk and stamps
+// idempotency keys.
+//
+// Resolution order for a line with no parseable timestamp:
+//
+//  1. the last timestamp successfully parsed earlier in the same chunk
+//     (monotonic carry-forward — the common case: a lifecycle row sits
+//     between two timestamped rows);
+//  2. otherwise the first timestamp that appears after it in the chunk
+//     (covers a chunk that opens with untimestamped lines);
+//  3. otherwise the unix epoch, unchanged — a chunk with no timestamps
+//     anywhere gives us nothing to carry.
+//
+// NOTE: MakeIdempotencyKey hashes occurred_at, so changing a line's
+// resolved timestamp changes its key. The daemon only parses bytes past
+// the offsets recorded in state.json, so already-shipped history is
+// never re-parsed and no duplicate is produced in normal operation.
+// A state reset or a forced full re-scan WOULD re-ship the affected
+// history under new keys (Grok especially, where every line previously
+// hashed against the epoch). Do not reset state to "backfill" this fix;
+// prod history is repaired in place server-side instead.
+func finalizeEvents(pending []pendingEvent) []Event {
+	if len(pending) == 0 {
+		return nil
+	}
+	resolved := make([]bool, len(pending))
+
+	// Pass 1 — carry the last seen timestamp forward.
+	var last time.Time
+	haveLast := false
+	for i := range pending {
+		if pending[i].hasTime {
+			last = pending[i].occurredAt
+			haveLast = true
+			resolved[i] = true
+			continue
+		}
+		if haveLast {
+			pending[i].occurredAt = last
+			resolved[i] = true
+		}
+	}
+
+	// Pass 2 — for the leading run of untimestamped lines, borrow the
+	// first timestamp that follows.
+	var next time.Time
+	haveNext := false
+	for i := len(pending) - 1; i >= 0; i-- {
+		if pending[i].hasTime {
+			next = pending[i].occurredAt
+			haveNext = true
+			continue
+		}
+		if !resolved[i] && haveNext {
+			pending[i].occurredAt = next
+			resolved[i] = true
+		}
+	}
+
+	events := make([]Event, 0, len(pending))
+	for i := range pending {
+		p := &pending[i]
+		if !resolved[i] {
+			p.occurredAt = epochSentinel
+		}
+		events = append(events, Event{
+			ExternalSessionID: p.sessionID,
+			Tool:              p.tool,
+			Type:              p.etype,
+			OccurredAt:        p.occurredAt,
+			IdempotencyKey:    MakeIdempotencyKey(p.sessionID, p.etype, p.occurredAt, p.intrinsic),
+			Payload:           p.payload,
+		})
+	}
+	return events
 }
 
 // ------------------------------------------------------------------
@@ -377,8 +523,8 @@ type codexPayloadHead struct {
 
 func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 	var (
-		events []Event
-		errs   []ParseError
+		pending []pendingEvent
+		errs    []ParseError
 	)
 	scan := newLineScanner(chunk)
 	for scan.Scan() {
@@ -447,30 +593,30 @@ func parseCodex(sessionID string, chunk []byte) ([]Event, []ParseError) {
 			et = EventRaw
 		}
 
-		ts, err := parseCodexTimestamp(env.Timestamp)
-		if err != nil {
-			ts = time.Unix(0, 0).UTC()
-		}
-		intrinsic := hashLine(line)
-		events = append(events, Event{
-			ExternalSessionID: sessionID,
-			Tool:              ToolCodex,
-			Type:              et,
-			OccurredAt:        ts,
-			IdempotencyKey:    MakeIdempotencyKey(sessionID, et, ts, intrinsic),
-			Payload:           cloneBytes(line),
+		// Untimestamped rows do occur (e.g. {"type":"thread_spawn_edge",
+		// "payload":{…}}). finalizeEvents carries a neighbouring
+		// timestamp in rather than stamping the unix epoch.
+		ts, tsErr := parseCodexTimestamp(env.Timestamp)
+		pending = append(pending, pendingEvent{
+			sessionID:  sessionID,
+			tool:       ToolCodex,
+			etype:      et,
+			occurredAt: ts,
+			hasTime:    tsErr == nil,
+			intrinsic:  hashLine(line),
+			payload:    cloneBytes(line),
 		})
 	}
 	if err := scan.Err(); err != nil {
 		errs = append(errs, ParseError{Tool: ToolCodex, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
-	return events, errs
+	return finalizeEvents(pending), errs
 }
 
 func parseGrok(sessionID string, chunk []byte) ([]Event, []ParseError) {
 	var (
-		events []Event
-		errs   []ParseError
+		pending []pendingEvent
+		errs    []ParseError
 	)
 	scan := newLineScanner(chunk)
 	for scan.Scan() {
@@ -488,37 +634,58 @@ func parseGrok(sessionID string, chunk []byte) ([]Event, []ParseError) {
 			continue
 		}
 		et := classifyGrokLine(raw)
-		ts := time.Unix(0, 0).UTC()
-		for _, key := range []string{"timestamp", "occurred_at", "at", "started_at"} {
-			if raw[key] == nil {
-				continue
-			}
-			var s string
-			if err := json.Unmarshal(raw[key], &s); err == nil && s != "" {
-				if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
-					ts = parsed
-					break
-				}
-				if parsed, err := time.Parse(time.RFC3339, s); err == nil {
-					ts = parsed
-					break
-				}
-			}
-		}
-		intrinsic := hashLine(line)
-		events = append(events, Event{
-			ExternalSessionID: sessionID,
-			Tool:              ToolGrok,
-			Type:              et,
-			OccurredAt:        ts,
-			IdempotencyKey:    MakeIdempotencyKey(sessionID, et, ts, intrinsic),
-			Payload:           cloneBytes(line),
+		ts, hasTime := parseGrokTimestamp(raw)
+		pending = append(pending, pendingEvent{
+			sessionID:  sessionID,
+			tool:       ToolGrok,
+			etype:      et,
+			occurredAt: ts,
+			hasTime:    hasTime,
+			intrinsic:  hashLine(line),
+			payload:    cloneBytes(line),
 		})
 	}
 	if err := scan.Err(); err != nil {
 		errs = append(errs, ParseError{Tool: ToolGrok, Source: sessionID, Reason: "scanner: " + err.Error()})
 	}
-	return events, errs
+	return finalizeEvents(pending), errs
+}
+
+// grokTimestampKeys are the top-level keys Grok has shipped a timestamp
+// under, in precedence order. `ts` is by far the most common: every line
+// of ~/.grok/sessions/<cwd>/<id>/events.jsonl carries it
+// ({"ts":"2026-08-15T18:48:39.761Z","type":"phase_changed",…}) and its
+// absence from this list is what pinned 1.35M prod events to the unix
+// epoch. The *_at keys come from the snapshot sidecars (summary.json:
+// created_at / updated_at / last_active_at; subagent meta.json:
+// started_at / completed_at).
+var grokTimestampKeys = []string{
+	"ts",
+	"timestamp",
+	"occurred_at",
+	"at",
+	"started_at",
+	"created_at",
+	"updated_at",
+	"last_active_at",
+	"completed_at",
+}
+
+// parseGrokTimestamp returns the first parseable timestamp on a Grok
+// line and whether one was found. Both string (RFC3339 / RFC3339Nano)
+// and numeric (unix seconds / millis / micros / nanos — updates.jsonl
+// ships 10-digit seconds) shapes are accepted.
+func parseGrokTimestamp(raw map[string]json.RawMessage) (time.Time, bool) {
+	for _, key := range grokTimestampKeys {
+		v, ok := raw[key]
+		if !ok || v == nil {
+			continue
+		}
+		if t, err := parseJSONTimestamp(v); err == nil {
+			return t, true
+		}
+	}
+	return time.Unix(0, 0).UTC(), false
 }
 
 func classifyGrokLine(raw map[string]json.RawMessage) EventType {

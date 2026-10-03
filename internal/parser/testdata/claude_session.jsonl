@@ -1,0 +1,5 @@
+{"type":"started","agentId":"explore-1","key":"v2:01a0028c-5fa5-7b70-bac8-d64774207fe8"}
+{"type":"user","uuid":"u1","sessionId":"sess-abc","timestamp":"2026-08-15T18:48:39.761Z","message":{"role":"user","content":"hi"}}
+{"type":"assistant","uuid":"u2","sessionId":"sess-abc","timestamp":"2026-08-15T18:48:41.204Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}
+{"type":"stopped","agentId":"explore-1","key":"v2:01a0028c-5fa5-7b70-bac8-d64774207fe8"}
+{"type":"system","uuid":"u3","sessionId":"sess-abc","timestamp":"2026-08-15T18:48:43.900Z","content":"system note","subtype":"info"}
