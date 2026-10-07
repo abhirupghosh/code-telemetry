@@ -1,18 +1,20 @@
 [Unit]
-Description=Neura Code Telemetry (Claude Code + Codex)
+Description=Neura Code Telemetry and Native Session Shipping
 Documentation=https://github.com/abhirupghosh/code-telemetry
 After=network-online.target
 Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=120
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/code-telemetry
+KillMode=mixed
+TimeoutStopSec=25s
 
 # Restart policy: small bursts of failures are forgiven, sustained failure stops.
 Restart=on-failure
 RestartSec=10s
-StartLimitBurst=5
-StartLimitIntervalSec=120
 
 # Resource ceilings. The daemon is mostly idle; these are belt + suspenders so a
 # runaway upload or backfill loop can't eat the laptop.
@@ -27,6 +29,8 @@ IOSchedulingClass=idle
 # The env file lives under ~/.config/code-telemetry, which is exposed read-only
 # via BindReadOnlyPaths= below so this lookup still resolves under the tmpfs.
 Environment=CODE_TELEMETRY_CONFIG=%h/.config/code-telemetry/config.json
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/code-telemetry/env
 
 # Sandboxing.
@@ -45,7 +49,11 @@ ProtectSystem=strict
 ProtectHome=tmpfs
 
 # Read-only inputs: transcript sources + config.
-BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
+BindReadOnlyPaths=-%h/.claude -%h/.codex -%h/.grok %h/.config/code-telemetry
+BindReadOnlyPaths=%h/.local/bin %h/.local/share/code-telemetry
+# Git metadata must be readable to bind a snapshot to an exact local commit.
+# Other workspace roots need an explicit read-only deployment drop-in.
+BindReadOnlyPaths=-%h/code -%h/repos
 
 # Read-write outputs: durable state DB + cache. These dirs MUST exist before
 # the unit starts (scripts/install.sh creates them); otherwise the bind mount

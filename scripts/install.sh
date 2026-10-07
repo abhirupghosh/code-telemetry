@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Install or upgrade code-telemetry as a per-user systemd service.
+# Install or upgrade code-telemetry as a per-user systemd or launchd service.
 #
 # Idempotent. Safe to re-run for upgrades. Supports two modes:
 #
 #   ./scripts/install.sh                  # interactive: prompts for config
 #   ./scripts/install.sh --non-interactive  # bootstrap mode: defaults, no prompts
 #
-# In --non-interactive mode the script will NOT prompt for an API key and will
-# leave upload disabled by default; the developer enables it later by editing
-# ~/.config/code-telemetry/env and ~/.config/code-telemetry/config.json.
+# Requires NEURA_CLI_BUNDLE and NEURA_CLI_LOCK_SHA256 from the approved Neura
+# release. Native-session shipping is mandatory, not an upload opt-in.
+# Preserve existing personal enrollment; this script never saves new secrets.
 set -euo pipefail
+umask 077
+
+OS="$(uname -s)"
+case "$OS" in Linux|Darwin) ;; *) echo 'macOS/Linux only' >&2; exit 1 ;; esac
 
 NON_INTERACTIVE=0
 for arg in "$@"; do
@@ -25,10 +29,12 @@ done
 BIN_DIR="${HOME}/.local/bin"
 CFG_DIR="${HOME}/.config/code-telemetry"
 UNIT_DIR="${HOME}/.config/systemd/user"
+if [[ "$OS" == Darwin ]]; then UNIT_DIR="${HOME}/Library/LaunchAgents"; fi
 BIN_PATH="${BIN_DIR}/code-telemetry"
 CFG_PATH="${CFG_DIR}/config.json"
 ENV_PATH="${CFG_DIR}/env"
 UNIT_PATH="${UNIT_DIR}/code-telemetry.service"
+if [[ "$OS" == Darwin ]]; then UNIT_PATH="${UNIT_DIR}/ai.neura.code-telemetry.plist"; fi
 STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/code-telemetry"
 CACHE_DIR="${HOME}/.cache/code-telemetry"
 
@@ -63,19 +69,7 @@ prompt_yes_no() {
   [[ "$def" == "y" ]] && hint="[Y/n]" || hint="[y/N]"
   read -r -p "$p $hint: " answer </dev/tty || answer=""
   answer="${answer:-$def}"
-  [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
-}
-
-prompt_secret() {
-  # Read a secret silently. Empty result means "skip".
-  local p="$1" answer
-  if [[ $NON_INTERACTIVE -eq 1 ]]; then
-    printf ''
-    return 0
-  fi
-  read -r -s -p "$p: " answer </dev/tty || answer=""
-  printf '\n' >&2
-  printf '%s\n' "$answer"
+  case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
 
 # ---------------------------------------------------------------------------
@@ -98,6 +92,9 @@ if [[ -x "$BIN_PATH" ]]; then
     log "    (non-interactive: upgrading in place)"
   fi
 fi
+
+# Fail closed before replacing the daemon or enabling a service without its CLI.
+bash "$REPO_ROOT/scripts/install-neura-cli.sh"
 
 # ---------------------------------------------------------------------------
 # 2. Build (skip if a prebuilt binary already exists at bin/code-telemetry)
@@ -131,11 +128,11 @@ if [[ -f "$CFG_PATH" ]]; then
 else
   log "==> writing fresh config to $CFG_PATH"
   neura_url="$(prompt 'Neura base URL' 'https://api.neura.abhirupghosh.com')"
-  api_key="$(prompt_secret 'Neura API key (leave empty to configure later)')"
-  cwd_enabled_default="true"
+  neura_url="${CODE_TELEMETRY_NEURA_URL:-$neura_url}"
+  [[ "$neura_url" =~ ^https?://[a-zA-Z0-9.:/_-]+$ ]] || die 'Neura base URL contains unsupported characters'
   if prompt_yes_no "Enable cwd-resolver?" "y"; then cwd_enabled="true"; else cwd_enabled="false"; fi
-  # Upload defaults OFF for staged rollout — Neura backend is still being wired up.
-  if prompt_yes_no "Enable upload to Neura now? (default: no; enable after backend lands)" "n"; then
+  # This older enrichment toggle does not gate mandatory native-session shipping.
+  if prompt_yes_no "Enable optional cwd-context enrichment upload?" "n"; then
     upload_enabled="true"
   else
     upload_enabled="false"
@@ -160,36 +157,47 @@ else
 EOF
   chmod 600 "$CFG_PATH"
   log "    wrote $CFG_PATH (mode 0600)"
-  if [[ -n "$api_key" ]]; then
-    cat > "$ENV_PATH" <<EOF
-CODE_TELEMETRY_API_KEY=${api_key}
-EOF
-    chmod 600 "$ENV_PATH"
-    log "    wrote $ENV_PATH (mode 0600)"
-  else
-    log "    no API key entered — set CODE_TELEMETRY_API_KEY in $ENV_PATH before enabling uploads."
-    # Still seed an empty env file so the systemd EnvironmentFile= line has something to read.
-    if [[ ! -f "$ENV_PATH" ]]; then
-      cat > "$ENV_PATH" <<EOF
-# Add Neura credentials here, then restart the service:
-#   systemctl --user restart code-telemetry.service
-# CODE_TELEMETRY_API_KEY=...
-EOF
-      chmod 600 "$ENV_PATH"
-    fi
-  fi
-  cwd_enabled_default="${cwd_enabled}"  # silence shellcheck about unused var
-  : "$cwd_enabled_default"
+fi
+
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_TELEMETRY_API_KEY=[^#[:space:]]+' "$ENV_PATH" 2>/dev/null \
+  && ! grep -Eq '"api_key"[[:space:]]*:[[:space:]]*"[^"[:space:]]+' "$CFG_PATH"; then
+  die 'No persisted enrollment found. Configure your existing per-user secure service enrollment (Infisical); no credentials were saved and service was not enabled.'
 fi
 
 # ---------------------------------------------------------------------------
 # 4. systemd unit
 # ---------------------------------------------------------------------------
+if [[ "$OS" == Darwin ]]; then
+  log "==> installing launchd user agent"
+  install -m 0755 "$REPO_ROOT/scripts/run-managed.sh" "$BIN_DIR/code-telemetry-run"
+  "$HOME/.local/share/code-telemetry/neura-cli/bin/python" - "$REPO_ROOT/deploy/launchd/ai.neura.code-telemetry.plist" "$UNIT_PATH" "$HOME" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+source, destination, home = sys.argv[1:]
+data = plistlib.loads(Path(source).read_bytes())
+def expand(value):
+    if isinstance(value, str):
+        return value.replace("__HOME__", home)
+    if isinstance(value, list):
+        return [expand(item) for item in value]
+    if isinstance(value, dict):
+        return {key: expand(item) for key, item in value.items()}
+    return value
+Path(destination).write_bytes(plistlib.dumps(expand(data)))
+PY
+  chmod 600 "$UNIT_PATH"
+  launchctl bootout "gui/$(id -u)/ai.neura.code-telemetry" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$UNIT_PATH"
+  log 'tail logs in ~/.local/state/code-telemetry/daemon.log'
+  exit 0
+fi
+
 log "==> installing systemd user unit"
 install -m 0644 "$REPO_ROOT/deploy/systemd/code-telemetry.service" "$UNIT_PATH"
 
 if command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
-  if systemctl --user daemon-reload && systemctl --user enable --now code-telemetry.service 2>/dev/null; then
+  if systemctl --user daemon-reload && systemctl --user enable code-telemetry.service && systemctl --user restart code-telemetry.service; then
     log ""
     log "==> service status"
     systemctl --user --no-pager status code-telemetry.service || true

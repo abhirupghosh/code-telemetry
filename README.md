@@ -8,6 +8,14 @@ files and ships new bytes to Neura, which forwards them to S3.
 
 ## What it does
 
+Every daemon also starts **mandatory native-session shipping** through the
+parent-owned `neura sessions sync --watch` CLI, using its existing personal
+Neura identity. There is no per-session opt-in. This is separate from the
+existing telemetry event upload and optional enrichment toggles below.
+See [native-session shipping](docs/native-session-shipping.md) for the
+approved CLI bundle, health codes and coverage limits. A running daemon
+without a working CLI is **not** proof that native sessions are shipping.
+
 Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`, the
 top-level prompt-history files, and `~/.codex/logs_2.sqlite`, then ships
 new bytes / rows / snapshots to Neura with byte-offset idempotency. Also
@@ -70,34 +78,46 @@ codex-coverage diagnostic.
 
 ## Install
 
-The supported install path is the bundled script + systemd `--user` unit:
+The managed install path is the bundled script + systemd `--user` (Linux)
+or launchd user agent (macOS). Before installation, obtain the approved
+Neura CLI wheelhouse and independently approved lock digest from the Neura
+release owner. Have uv 0.12.23 and your existing personal service enrollment
+available; the installer manages Python, but never creates or saves secrets.
 
 ```sh
 git clone git@github.com:abhirupghosh/code-telemetry.git
 cd code-telemetry
-./scripts/install.sh
+NEURA_CLI_BUNDLE=/path/to/approved/bundle \
+NEURA_CLI_LOCK_SHA256=<approved-requirements.lock-sha256> ./scripts/install.sh
 ```
 
 The script will:
 
-1. Build `bin/code-telemetry` (or reuse a prebuilt binary if present).
-2. Install the binary to `~/.local/bin/code-telemetry`.
-3. Prompt for `neura_base_url`, API key, cwd-resolver opt-in, and
-   upload opt-in, then write `~/.config/code-telemetry/config.json` +
-   `~/.config/code-telemetry/env` (mode 0600 on both).
-4. Install the systemd unit at
-   `~/.config/systemd/user/code-telemetry.service` and `enable --now`
-   it under `systemctl --user`.
+1. Verify the CLI lock digest, install a pinned managed interpreter and
+   hash-checked wheels offline, and verify local `sessions sync --help`.
+   No provider session is launched by installation.
+2. Build/install the Go daemon to `~/.local/bin/code-telemetry`.
+3. Preserve existing configuration/enrollment. New JSON configuration is
+   mode 0600 and contains no API token. The optional cwd-context upload
+   toggle does **not** disable native shipping.
+4. Install and start/restart the platform user service. Missing CLI package
+   or enrollment fails visibly rather than leaving a silently disabled daemon.
 
 For unattended bootstrap (e.g. CI image bake), use:
 
 ```sh
-./scripts/install.sh --non-interactive
+NEURA_CLI_BUNDLE=/path/to/approved/bundle \
+NEURA_CLI_LOCK_SHA256=<approved-requirements.lock-sha256> \
+  ./scripts/install.sh --non-interactive
 ```
 
-This installs everything but leaves the API key empty and upload
-disabled. Fill in `~/.config/code-telemetry/env` and restart the unit
-to start shipping.
+Unattended installation has the same prerequisites and mandatory shipping.
+It does not provision credentials. Secrets belong in Infisical; retain the
+existing enrolled personal-token service integration, never substitute a
+shared/service token. Legacy local enrollment is consumed for compatibility
+but this installer does not write a new credential file. If enrollment is
+missing, the service is not enabled. The parent Neura release must supply
+the bundle; this repository does not publish one.
 
 ## Operate
 
@@ -117,6 +137,8 @@ State files live under `~/.local/state/code-telemetry/`:
 
 - `state.json` — per-file `(inode, synced_offset, size, last_synced_at)`.
 - `cwd-context.json` — TTL'd cache of resolved cwd → git context.
+- `sessions-health.json` — native CLI process state, safe poll counters,
+  retry delay and last-report timestamp (mode 0600, beside `state.json`).
 
 Both files are written atomically (rename-over-temp) and are safe to
 delete; the daemon will rebuild them on the next start (re-shipping
@@ -126,7 +148,9 @@ headers).
 ## Upgrade
 
 ```sh
-cd code-telemetry && git pull && ./scripts/install.sh
+cd code-telemetry && git pull
+# Supply the new approved bundle/digest as at installation.
+./scripts/install.sh
 ```
 
 The install script detects an existing install, calls the running

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Uninstall code-telemetry. Removes the binary and systemd unit; preserves
+# Uninstall code-telemetry. Removes the binary and platform user service; preserves
 # config and state by default (delete manually if you want them gone).
 #
 #   ./scripts/uninstall.sh                # interactive
@@ -23,6 +23,9 @@ done
 BIN_PATH="${HOME}/.local/bin/code-telemetry"
 CFG_DIR="${HOME}/.config/code-telemetry"
 UNIT_PATH="${HOME}/.config/systemd/user/code-telemetry.service"
+if [[ "$(uname -s)" == Darwin ]]; then
+  UNIT_PATH="${HOME}/Library/LaunchAgents/ai.neura.code-telemetry.plist"
+fi
 STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/code-telemetry"
 
 log() { printf '%s\n' "$*"; }
@@ -36,11 +39,13 @@ prompt_yes_no() {
   [[ "$def" == "y" ]] && hint="[Y/n]" || hint="[y/N]"
   read -r -p "$p $hint: " answer </dev/tty || answer=""
   answer="${answer:-$def}"
-  [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
+  case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
 
 log "==> stopping service"
-if command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
+if [[ "$(uname -s)" == Darwin ]]; then
+  launchctl bootout "gui/$(id -u)/ai.neura.code-telemetry" 2>/dev/null || true
+elif command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
   systemctl --user disable --now code-telemetry.service 2>/dev/null || true
 else
   log "    systemctl --user unavailable, skipping"
@@ -53,6 +58,9 @@ fi
 if [[ -x "$BIN_PATH" ]]; then
   log "==> removing $BIN_PATH"
   rm -f "$BIN_PATH"
+fi
+if [[ -f "$HOME/.local/bin/code-telemetry-run" ]]; then
+  rm -f "$HOME/.local/bin/code-telemetry-run"
 fi
 
 if command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
