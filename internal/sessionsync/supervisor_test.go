@@ -22,8 +22,36 @@ func testSupervisor(t *testing.T) *Supervisor {
 }
 
 func TestCommandUsesEnvironmentNotCredentialsInArgv(t *testing.T) {
-	t.Setenv("ANTHROPIC_API_KEY", "fixture-provider-key")
+	home := t.TempDir()
+	safe := map[string]string{
+		"HOME":          home,
+		"PATH":          "/fixture/bin",
+		"TMPDIR":        home,
+		"LANG":          "C",
+		"LC_ALL":        "C",
+		"SSL_CERT_FILE": filepath.Join(home, "cert.pem"),
+		"SSL_CERT_DIR":  filepath.Join(home, "certs"),
+	}
+	for key, value := range safe {
+		t.Setenv(key, value)
+	}
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{
+		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+		"OPENAI_API_KEY", "OPENAI_BASE_URL", "XAI_API_KEY", "GROK_API_KEY",
+		"CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_EXTRA_BODY",
+		"CODEX_CONFIG_OVERRIDES", "GROK_CONFIG", "BASH_ENV", "PYTHONPATH",
+	} {
+		t.Setenv(key, "fixture-forbidden-"+key)
+	}
 	t.Setenv("NEURA_API_TOKEN", "wrong-token")
+	t.Setenv("NEURA_API_URL", "https://wrong-neura.invalid")
+	t.Setenv("PYTHONUNBUFFERED", "0")
 	s := testSupervisor(t)
 	cmd := s.command()
 	if !reflect.DeepEqual(cmd.Args[1:], []string{"sessions", "sync", "--watch"}) {
@@ -34,12 +62,75 @@ func TestCommandUsesEnvironmentNotCredentialsInArgv(t *testing.T) {
 			t.Fatal("auth or URL leaked into argv")
 		}
 	}
-	env := strings.Join(cmd.Env, "\n")
-	if !strings.Contains(env, "NEURA_API_TOKEN="+s.cfg.Token) || !strings.Contains(env, "NEURA_API_URL="+s.cfg.BaseURL) {
-		t.Fatal("personal daemon identity was not forwarded")
+	want := safe
+	want["NEURA_API_TOKEN"] = s.cfg.Token
+	want["NEURA_API_URL"] = s.cfg.BaseURL
+	want["PYTHONUNBUFFERED"] = "1"
+	got := make(map[string]string)
+	for _, entry := range cmd.Env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatal("malformed child environment")
+		}
+		if _, duplicate := got[key]; duplicate {
+			t.Fatalf("duplicate child environment key: %s", key)
+		}
+		got[key] = value
 	}
-	if strings.Contains(env, "fixture-provider-key") || strings.Contains(env, "wrong-token") {
-		t.Fatal("provider credentials or stale Neura identity inherited")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("safe environment or personal identity changed, or forbidden environment inherited")
+	}
+}
+
+func TestManagedChildNativeRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selector string
+		root     int
+	}{
+		{name: "defaults"},
+		{name: "claude", selector: "CLAUDE_CONFIG_DIR", root: 0},
+		{name: "codex", selector: "CODEX_HOME", root: 1},
+		{name: "grok", selector: "GROK_HOME", root: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"} {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := []string{filepath.Join(home, ".claude"), filepath.Join(home, ".codex"), filepath.Join(home, ".grok")}
+			if tc.selector != "" {
+				want[tc.root] = filepath.Join(home, "relocated-"+tc.name)
+				t.Setenv(tc.selector, want[tc.root])
+			}
+			s := testSupervisor(t)
+			s.cfg.CLIPath = filepath.Join(home, "neura-fixture")
+			fixture := `#!/bin/sh
+printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "${CODEX_HOME:-$HOME/.codex}" "${GROK_HOME:-$HOME/.grok}" > "$HOME/selected-roots"
+`
+			if err := os.WriteFile(s.cfg.CLIPath, []byte(fixture), 0700); err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.startCommand()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(home, "selected-roots"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("managed child roots = %v; want %v", got, want)
+			}
+		})
 	}
 }
 

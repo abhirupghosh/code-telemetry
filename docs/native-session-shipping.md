@@ -42,11 +42,16 @@ fixture. It is not a disable switch; a bad path stays unhealthy and retries.
 For systemd an alternate path/runtime must also be exposed read-only.
 
 The child receives `NEURA_API_TOKEN` from daemon `APIKey` and `NEURA_API_URL`
-from `NeuraBaseURL`. Neither goes in argv. Only HOME, PATH, TMPDIR, locale
-and TLS certificate paths are inherited, plus `PYTHONUNBUFFERED=1`. Provider
-credential environment variables, hooks and unrelated secrets are not
-forwarded. Child stderr and unrecognized stdout are discarded, never logged
-or persisted. Generic error codes intentionally omit child error bytes.
+from `NeuraBaseURL`. Neither goes in argv. Only HOME, PATH, TMPDIR, locale,
+TLS certificate paths and the non-secret `CLAUDE_CONFIG_DIR`, `CODEX_HOME`
+and `GROK_HOME` path selectors are inherited, plus `PYTHONUNBUFFERED=1`.
+Unset or empty selectors retain the default `~/.claude`, `~/.codex` and
+`~/.grok` roots. The Neura CLI still requires native roots to be absolute,
+within HOME and free of symlinks; forwarding a selector does not bypass
+those checks. Provider credential/configuration environment variables,
+hooks and unrelated secrets are not forwarded. Child stderr and
+unrecognized stdout are discarded, never logged or persisted. Generic
+error codes intentionally omit child error bytes.
 
 ## Health and retry
 
@@ -110,6 +115,31 @@ linked worktree Git metadata paths. Do not disable the sandbox. Native
 snapshot shipping never uploads repository/worktree content; repositories
 remain in Git. Custom telemetry source roots are **not** automatically
 forwarded as arbitrary native CLI roots.
+
+### Relocated native stores in systemd
+
+An eligible relocated native store also needs an explicit **read-only**
+systemd deployment drop-in: preserving its selector does not make the path
+visible through `ProtectHome=tmpfs`. For example,
+`~/.config/systemd/user/code-telemetry.service.d/native-roots.conf` can contain:
+
+```ini
+[Service]
+Environment=CLAUDE_CONFIG_DIR=%h/native/claude
+Environment=CODEX_HOME=%h/native/codex
+Environment=GROK_HOME=%h/native/grok
+BindReadOnlyPaths=%h/native/claude %h/native/codex %h/native/grok
+```
+
+Use the actual existing, nonsymlink store paths under the employee's HOME,
+and include only the providers being relocated. If selectors already come
+from approved service enrollment, the drop-in only needs the corresponding
+`BindReadOnlyPaths=` entries. These entries add to the unit's existing
+read-only binds; do not reset them, expose all of HOME, add writable native
+store mounts or disable the sandbox. Git workspace/linked-worktree metadata
+outside the existing binds still needs its own explicit read-only entries.
+Apply and reload/restart the service only through the approved deployment
+process. The shipped unit's sandbox remains unchanged.
 
 Devin hosted continuation is not discovered by this local watcher. Its
 explicit SAME-HOSTED-SESSION continuation needs the recipient-authorized

@@ -67,7 +67,7 @@ func (s *Supervisor) command() *exec.Cmd {
 	cmd := exec.Command(s.cfg.CLIPath, "sessions", "sync", "--watch")
 	cmd.Dir = filepath.Dir(s.cfg.HealthPath)
 	// Do not inherit provider credentials, session hooks or unrelated secrets.
-	for _, key := range []string{"HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+	for _, key := range []string{"HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"} {
 		if value, ok := os.LookupEnv(key); ok {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
