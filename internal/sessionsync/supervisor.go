@@ -238,6 +238,7 @@ func (s *Supervisor) persistLocked() {
 	s.health.UpdatedAt = time.Now().UTC()
 	data, _ := json.Marshal(s.health)
 	if err := writeHealth(s.cfg.HealthPath, data); err != nil {
+		s.health.Code, s.health.Healthy = "health_write_failed", false
 		s.log.Warn("native session health write failed", "code", "health_write_failed")
 	}
 }

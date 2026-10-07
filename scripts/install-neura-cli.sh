@@ -16,7 +16,8 @@ else
 fi
 [[ "${actual%% *}" == "$lock_sha" ]] || die 'Neura CLI lock integrity check failed'
 command -v uv >/dev/null || die 'install the approved uv 0.12.23 executable first; no system Python is required'
-[[ "$(uv --version)" == 'uv 0.12.23' ]] || die 'uv 0.12.23 is required for this managed CLI release'
+read -r uv_name uv_version _ <<< "$(uv --version)"
+[[ "$uv_name" == uv && "$uv_version" == 0.12.23 ]] || die 'uv 0.12.23 is required for this managed CLI release'
 
 release="$root/releases/$lock_sha"
 mkdir -p "$release"
