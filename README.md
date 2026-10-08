@@ -16,14 +16,40 @@ See [native-session shipping](docs/native-session-shipping.md) for the
 approved CLI bundle, health codes and coverage limits. A running daemon
 without a working CLI is **not** proof that native sessions are shipping.
 
-Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`, the
-top-level prompt-history files, and `~/.codex/logs_2.sqlite`, then ships
-new bytes / rows / snapshots to Neura with byte-offset idempotency. Also
-extracts each agent's `cwd` from every transcript line, resolves it to git
-context (remote, repo, branch, commit, worktree flag) **while the
-directory still exists on disk**, and uploads the resolved entry to the
-cwd-context endpoint. See `docs/cwd-context-endpoint.md` for the wire
-contract.
+Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`,
+`~/.grok/sessions/**`, the top-level prompt-history files, and
+`~/.codex/logs_2.sqlite`, then ships new bytes / rows / snapshots to
+Neura with byte-offset idempotency. Heavy provider dirs (`tool-results`,
+`terminal`, `compaction*`, `file-history`, caches) are never walked.
+Also extracts each agent's `cwd` and every file path its tool calls
+read or edit, resolves them to git context (toplevel, remote, branch,
+commit, worktree flag) **while the directory still exists on disk**,
+and uploads the resolved entries in batches to the git-context
+endpoint. See `docs/git-context-endpoint.md` for the wire contract.
+
+New on-disk files from a provider go on that source's `ExtraBasenames`
+(example: Grok `prompt_context.json`). The daemon maps the JSON to a
+Neura event type and ships the object verbatim; meaning (inject vs
+read, file graph) is derived server-side.
+
+Generated **memory trees** are watched as ExtraRoots / MemoryDirNames,
+not by pointing Root at the whole `~/.codex` or `~/.grok` home:
+
+| Harness | Where | What we ship |
+| --- | --- | --- |
+| Claude | `~/.claude/projects/<proj>/memory/*.md`, `~/.claude/memory/` | body ≤64KiB + project_key |
+| Codex | `~/.codex/memories/*.md`; `memories_1.sqlite` size only | no WAL |
+| Grok | `~/.grok/memory/**/*.md` | body ≤64KiB + workspace key |
+
+Chat sessions join Claude memory by encoding cwd (`/` → `-`) to the
+project folder name. Index `MEMORY.md` is **loaded** on the agent path;
+topic files are **available** unless the session Read them. Synthetic
+session ids are `memory:<project_key>` so they stay out of the transcript
+list.
+
+The agent-skills post-commit hook log is also tailed and shipped to
+`/api/telemetry/commits`, with offsets advanced only on acknowledgment or
+permanent rejection. See [commit-log shipping](docs/commit-log.md).
 
 ## Architecture in one diagram
 
@@ -39,8 +65,8 @@ contract.
                                     |   cwdresolver.Observe  |
                                     |   -> git probe         |
                                     |   -> uploader          |
-                                    |      .UploadCwdContext |
-                                    |      (POST /cwd-context)
+                                    |      .UploadGitContext |
+                                    |      (POST /git-context)
                                     +------------------------+
                                               |
                                               v
@@ -98,8 +124,8 @@ The script will:
    No provider session is launched by installation.
 2. Build/install the Go daemon to `~/.local/bin/code-telemetry`.
 3. Preserve existing configuration/enrollment. New JSON configuration is
-   mode 0600 and contains no API token. The optional cwd-context upload
-   toggle does **not** disable native shipping.
+   mode 0600 and contains no API token. Git-context upload defaults ON;
+   its optional toggle does **not** disable mandatory native shipping.
 4. Install and start/restart the platform user service. Missing CLI package
    or enrollment fails visibly rather than leaving a silently disabled daemon.
 
@@ -137,13 +163,13 @@ State files live under `~/.local/state/code-telemetry/`:
 
 - `state.json` — per-file `(inode, synced_offset, size, last_synced_at)`.
 - `cwd-context.json` — TTL'd cache of resolved cwd → git context.
+- `health.json` — telemetry queue pressure, failures and stall detection.
 - `sessions-health.json` — native CLI process state, safe poll counters,
   retry delay and last-report timestamp (mode 0600, beside `state.json`).
 
-Both files are written atomically (rename-over-temp) and are safe to
-delete; the daemon will rebuild them on the next start (re-shipping
-catches up via byte offsets stored server-side in the idempotency
-headers).
+State and health are persisted independently; a healthy telemetry queue
+does not imply healthy native shipping. Keep offset stores across upgrades
+to avoid replaying acknowledged history.
 
 ## Upgrade
 
@@ -194,6 +220,8 @@ the daemon env.
 | `state_path`                         | `~/.local/state/code-telemetry/state.json`   | Atomic-write offset store.                                  |
 | `upload_interval_seconds`            | `5`                                          | Flush ticker cadence.                                       |
 | `max_batch_bytes`                    | `4194304` (4 MiB)                            | Hard upper bound per POST.                                  |
+| `max_buffered_bytes`                 | `67108864` (64 MiB)                          | In-memory backlog ceiling. Must stay well under the unit's `MemoryHigh=`. |
+| `max_buffered_events`                | `100000`                                     | Backlog ceiling by event count (secondary guard).           |
 | `http_timeout_seconds`               | `30`                                         | Per-request timeout.                                        |
 | `snapshot_interval_seconds`          | `86400`                                      | SQL tailer cadence.                                         |
 | `cwd_resolver.enabled`               | `true`                                       | Or `CWD_RESOLVER_ENABLED`.                                  |
@@ -224,11 +252,12 @@ This is expected — the path hash is `sha256(path)`, not a session-stable
 id. The server should dedupe by `(session_id, offset_start, offset_end)`,
 not by path hash.
 
-**cwd-context uploads are 404'ing.**
-Expected during the staged rollout: the resolver downgrades to
-local-only mode the first time it sees a 404 from
-`/api/telemetry/cwd-context`. Re-enable later with a daemon restart
-once the backend lands.
+**git-context uploads are 404'ing.**
+The backend predates the endpoint (or the route is not deployed yet). On a
+404 from `/api/telemetry/git-context` the resolver pauses upload for an
+hour, doubling per consecutive 404 up to 24h, and keeps its backlog. No
+restart is needed once the backend lands. Contexts the server has not
+acknowledged are also re-queued from local state on every start.
 
 **State got corrupted (won't parse on startup).**
 Delete `~/.local/state/code-telemetry/state.json` and restart. The

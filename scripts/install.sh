@@ -131,8 +131,11 @@ else
   neura_url="${CODE_TELEMETRY_NEURA_URL:-$neura_url}"
   [[ "$neura_url" =~ ^https?://[a-zA-Z0-9.:/_-]+$ ]] || die 'Neura base URL contains unsupported characters'
   if prompt_yes_no "Enable cwd-resolver?" "y"; then cwd_enabled="true"; else cwd_enabled="false"; fi
-  # This older enrichment toggle does not gate mandatory native-session shipping.
-  if prompt_yes_no "Enable optional cwd-context enrichment upload?" "n"; then
+  # cwd_resolver.upload_enabled gates POST /api/telemetry/git-context only.
+  # It never gates mandatory native-session shipping.
+  # Default ON: an older backend answers 404 and the daemon pauses upload
+  # with back-off (backlog kept), so there is no harm in enabling it early.
+  if prompt_yes_no "Upload repo (git) context to Neura?" "y"; then
     upload_enabled="true"
   else
     upload_enabled="false"
@@ -144,6 +147,8 @@ else
   "neura_base_url": "${neura_url}",
   "upload_interval_seconds": 5,
   "max_batch_bytes": 4194304,
+  "max_buffered_bytes": 67108864,
+  "max_buffered_events": 100000,
   "http_timeout_seconds": 30,
   "snapshot_interval_seconds": 86400,
   "cwd_resolver": {
@@ -197,7 +202,14 @@ log "==> installing systemd user unit"
 install -m 0644 "$REPO_ROOT/deploy/systemd/code-telemetry.service" "$UNIT_PATH"
 
 if command -v systemctl >/dev/null && systemctl --user >/dev/null 2>&1; then
-  if systemctl --user daemon-reload && systemctl --user enable code-telemetry.service && systemctl --user restart code-telemetry.service; then
+  # `enable --now` is a no-op for a service that is ALREADY running, which
+  # means an upgrade would keep the old unit's settings (e.g. the old
+  # MemoryHigh=) until the next manual restart. Enable, then restart
+  # explicitly — `restart` also starts an inactive unit, so this covers the
+  # fresh-install case too.
+  if systemctl --user daemon-reload &&
+    systemctl --user enable code-telemetry.service 2>/dev/null &&
+    systemctl --user restart code-telemetry.service 2>/dev/null; then
     log ""
     log "==> service status"
     systemctl --user --no-pager status code-telemetry.service || true

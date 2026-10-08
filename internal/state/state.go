@@ -21,6 +21,11 @@ type FileState struct {
 type Store struct {
 	path string
 	mu   sync.Mutex
+	// flushMu serialises Flush. Two concurrent flushes would share the
+	// same tmp file, and the older snapshot could be renamed over the
+	// newer one while flushedVersion records the newer — leaving stale
+	// offsets on disk until the next Put.
+	flushMu sync.Mutex
 	// version increments on every Put. flushedVersion is the value of
 	// version at the start of the last successful disk write. The store
 	// is "dirty" iff version != flushedVersion. We use a counter rather
@@ -70,6 +75,8 @@ func (s *Store) Put(f FileState) {
 // if no Put landed mid-flush — otherwise the next Flush will pick up
 // the new writes.
 func (s *Store) Flush() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	if s.version == s.flushedVersion {
 		s.mu.Unlock()

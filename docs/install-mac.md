@@ -6,6 +6,22 @@ Claude/Codex/Grok telemetry and optional Conductor enrichment. Follow
 coverage and health requirements. Do not assume any arbitrary installed
 Neura CLI supports the required watch protocol.
 
+## Telemetry and native capture
+
+Alongside native capture, the daemon ships transcript events, prompt history,
+Codex SQLite logs, and memory/instruction metadata. Claude project/global
+memory and Codex/Grok memory trees are watched without walking whole provider
+homes; Grok `prompt_context.json` is also ingested. Git context resolves both
+session cwd and touched paths by physical path while repositories exist.
+The post-commit hook log ships to `/api/telemetry/commits` with acknowledged
+offsets. See [git context](git-context-endpoint.md),
+[commit-log shipping](commit-log.md), and [Conductor](conductor-reader.md).
+
+Git-context upload defaults ON for new installs; its switch does not gate
+mandatory native shipping. Telemetry queue backpressure and stall health
+are separate from native health. An older backend may pause unsupported
+enrichment uploads with backoff while preserving their backlog.
+
 ## Prerequisites
 
 - Go 1.25+ / make for a source build, or an approved prebuilt Go binary.
@@ -50,6 +66,7 @@ twenty seconds. The Go daemon supervises native transport continuously.
 ```sh
 launchctl print "gui/$(id -u)/ai.neura.code-telemetry"
 tail -f ~/.local/state/code-telemetry/daemon.log
+cat ~/.local/state/code-telemetry/health.json
 cat ~/.local/state/code-telemetry/sessions-health.json
 ```
 

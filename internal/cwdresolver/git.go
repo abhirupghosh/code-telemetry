@@ -256,27 +256,79 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 		entry.IsGitRepo = false
 		return
 	}
+	// git discovers the repo from the PHYSICAL cwd (getcwd after chdir), so
+	// find the .git it will use the same way: resolve symlinks first, then
+	// walk up. A lexical walk would, for ~/outer/vendor -> /srv/other/src,
+	// check ~/outer/.git while git reads /srv/other/.git.
+	phys, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		entry.IsGitRepo = false
+		return
+	}
+	phys = filepath.Clean(phys)
+	anc := findGitAncestor(phys)
+	if anc == "" {
+		entry.IsGitRepo = false
+		return
+	}
+	// safeToProbe only inspects <cwd>/.git. When cwd is a subdirectory, git
+	// discovers the repo from an ancestor — apply the same ownership guard
+	// to that ancestor so a planted .git higher up is not trusted either.
+	if !samePath(anc, phys) {
+		if err := safeToProbe(anc); err != nil {
+			entry.IsGitRepo = false
+			return
+		}
+	}
 	out, err := g.run(ctx, timeout, cwd, "rev-parse", "--is-inside-work-tree")
 	if err != nil || out != "true" {
 		entry.IsGitRepo = false
 		return
 	}
-	entry.IsGitRepo = true
 
-	commonDir, _ := g.run(ctx, timeout, cwd, "rev-parse", "--git-common-dir")
-	gitDir, _ := g.run(ctx, timeout, cwd, "rev-parse", "--git-dir")
-	if commonDir != "" && gitDir != "" && !samePath(commonDir, gitDir) {
+	// The git toplevel is what the server keys a context on (root_path).
+	// A cwd deep inside a repo resolves to the repo root, not itself.
+	//
+	// It must be the directory holding the .git we found. Repo-local config
+	// can move the work tree anywhere (core.worktree=/home): a downloaded
+	// archive with such a .git would otherwise make the daemon report
+	// root_path=/home, and the server would attribute every $HOME session to
+	// that archive's remote. Linked worktrees and submodules keep their .git
+	// file at their own toplevel, so normal layouts pass.
+	top, err := g.run(ctx, timeout, cwd, "rev-parse", "--show-toplevel")
+	if err != nil || top == "" || !physicallySame(top, anc) {
+		entry.IsGitRepo = false
+		return
+	}
+	entry.IsGitRepo = true
+	entry.RootPath = logicalRoot(cwd, top)
+
+	// Run the remaining probes from the toplevel: relative --git-dir /
+	// --git-common-dir output is then relative to a known directory on
+	// every git version (older gits reported --git-common-dir relative to
+	// the toplevel even when invoked from a subdirectory).
+	base := cwd
+	if entry.RootPath != "" {
+		base = entry.RootPath
+	}
+	commonDir, _ := g.run(ctx, timeout, base, "rev-parse", "--git-common-dir")
+	gitDir, _ := g.run(ctx, timeout, base, "rev-parse", "--git-dir")
+	if commonDir != "" && gitDir != "" && !samePath(absJoin(base, commonDir), absJoin(base, gitDir)) {
 		entry.IsWorktree = true
-		if sup, _ := g.run(ctx, timeout, cwd, "rev-parse", "--show-superproject-working-tree"); sup != "" {
-			entry.MainRepoPath = sup
-		} else {
-			// commonDir is typically <main-repo>/.git, so its parent is the
-			// main repo's working tree.
-			entry.MainRepoPath = filepath.Dir(absJoin(cwd, commonDir))
+		// The common dir of a linked worktree is the main checkout's .git
+		// directory, so its parent is the main checkout's toplevel. A
+		// worktree of a bare repository has no main checkout: leave
+		// MainRepoPath empty rather than report the bare repo's parent.
+		common := filepath.Clean(absJoin(base, commonDir))
+		if filepath.Base(common) == ".git" {
+			entry.MainRepoPath = filepath.Dir(common)
 		}
 	}
 
 	if remote, _ := g.run(ctx, timeout, cwd, "config", "--get", "remote.origin.url"); remote != "" {
+		// Credentials embedded in a remote (https://user:token@host/...)
+		// must never reach the state file or the wire.
+		remote = StripUserinfo(remote)
 		entry.RemoteURL = remote
 		if slug := normalizeRepoSlug(remote); slug != "" {
 			entry.RepoSlug = slug
@@ -291,6 +343,21 @@ func probeGit(ctx context.Context, g gitRunner, timeout time.Duration, cwd strin
 	if commit, err := g.run(ctx, timeout, cwd, "rev-parse", "HEAD"); err == nil && commit != "" {
 		entry.Commit = commit
 	}
+}
+
+// physicallySame reports whether a and b name the same directory once
+// symlinks are resolved (git prints physical paths; on macOS a temp dir's
+// /var is /private/var). Unresolvable paths are never the same.
+func physicallySame(a, b string) bool {
+	ra, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		return false
+	}
+	rb, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(ra) == filepath.Clean(rb)
 }
 
 // samePath compares two paths after lexical cleaning. Good enough for the
@@ -356,4 +423,65 @@ func slugFromPath(p string) string {
 		return ""
 	}
 	return out[len(out)-2] + "/" + out[len(out)-1]
+}
+
+// StripUserinfo removes any "user[:password]@" component from a git remote
+// URL so a token embedded in an https remote never leaves the machine:
+//
+//	https://x-access-token:ghp_abc@github.com/o/r.git -> https://github.com/o/r.git
+//	ssh://git@github.com/o/r.git                      -> ssh://github.com/o/r.git
+//	git@github.com:o/r.git                            -> github.com:o/r.git
+//
+// String surgery (not url.Parse + String) keeps the rest of the remote
+// byte-identical: re-serialising would re-escape the path. Remotes with no
+// userinfo, and filesystem-path remotes, are returned unchanged.
+func StripUserinfo(remote string) string {
+	remote = strings.TrimSpace(remote)
+	if i := strings.Index(remote, "://"); i >= 0 {
+		authStart := i + 3
+		rest := remote[authStart:]
+		authEnd := strings.IndexAny(rest, "/?#")
+		if authEnd < 0 {
+			authEnd = len(rest)
+		}
+		if at := strings.LastIndex(rest[:authEnd], "@"); at >= 0 {
+			return remote[:authStart] + rest[at+1:]
+		}
+		return remote
+	}
+	// scp form: [userinfo@]host:path. The userinfo is everything before the
+	// first "@", provided it has no "/" (else it is a path) and what follows
+	// is a "host:path" whose host has no "/".
+	if strings.HasPrefix(remote, "/") {
+		return remote
+	}
+	at := strings.Index(remote, "@")
+	if at <= 0 || strings.Contains(remote[:at], "/") {
+		return remote
+	}
+	rest := remote[at+1:]
+	colon := strings.Index(rest, ":")
+	if colon <= 0 || strings.Contains(rest[:colon], "/") {
+		return remote
+	}
+	return rest
+}
+
+// findGitAncestor walks from dir towards the filesystem root and returns the
+// first directory containing a ".git" entry (directory, or worktree/submodule
+// pointer file), or "" if there is none. It is stat-only: no git exec. This is
+// the same discovery git performs, minus GIT_DIR / ceiling-directory knobs the
+// daemon never sets (gitEnv scrubs them).
+func findGitAncestor(dir string) string {
+	d := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return ""
+		}
+		d = parent
+	}
 }

@@ -1,17 +1,20 @@
 // Package uploader ships parsed telemetry events to Neura's
 // /api/telemetry/* endpoints.
 //
-// Two endpoints are live today (NEURA-644, merged 2026-05-30):
+// Endpoints:
 //
 //   - POST /api/telemetry/devices/register  — RegisterDevice
 //   - POST /api/telemetry/events            — UploadEventBatch
+//   - POST /api/telemetry/git-context       — UploadGitContext (contract v1;
+//     a 404 from an older backend maps to cwdresolver.EndpointNotFoundError
+//     and the resolver degrades to local-only)
+//   - POST /api/telemetry/commits           — UploadCommits (git_commit
+//     records from the agent-skills post-commit hook; see internal/commitlog)
 //
-// Two endpoints are referenced by the cwd-resolver and conductor reader
-// but are NOT yet implemented server-side. The corresponding methods
-// here (UploadCwdContext, UploadConductorSessionMeta) intentionally
-// return EndpointNotFoundError immediately, which the callers translate
-// into "graceful-degrade to local-only". When the server ships those
-// endpoints (NEURA-646 / NEURA-647 follow-ups) the stubs grow real bodies.
+// The conductor reader's endpoint is NOT yet implemented server-side:
+// UploadConductorSessionMeta intentionally returns EndpointNotFoundError
+// immediately, which the caller translates into "graceful-degrade to
+// local-only".
 //
 // The previous /api/telemetry/claude-codex raw-chunk endpoint is gone:
 // Neura now expects daemon-parsed events keyed by `idempotency_key`.
@@ -32,6 +35,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
@@ -100,6 +104,36 @@ type EventBatchRequest struct {
 type EventBatchResponse struct {
 	Accepted int `json:"accepted"`
 	Deduped  int `json:"deduped"`
+}
+
+// GitContextRequest matches POST /api/telemetry/git-context (contract v1).
+// device_id is always sent, empty before registration succeeds.
+type GitContextRequest struct {
+	DeviceID string                        `json:"device_id"`
+	Hostname string                        `json:"hostname"`
+	Entries  []cwdresolver.GitContextEntry `json:"entries"`
+}
+
+// GitContextResponse mirrors the server's 200 body.
+type GitContextResponse struct {
+	Accepted  int `json:"accepted"`
+	Unchanged int `json:"unchanged"`
+	Rejected  int `json:"rejected"`
+}
+
+// StatusError is returned by postJSON for a completed round-trip with a
+// non-2xx status (after retries, for 429/5xx). Its message is unchanged
+// from the untyped error it replaced; the type lets callers branch on the
+// status code.
+type StatusError struct {
+	Path   string
+	Status string
+	Code   int
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("POST %s: %s: %s", e.Path, e.Status, e.Body)
 }
 
 // Stats is a lock-free snapshot of upload health for the daemon health file.
@@ -394,7 +428,12 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) e
 	}
 	if resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		err := fmt.Errorf("POST %s: %s: %s", path, resp.Status, bytes.TrimSpace(snippet))
+		err := &StatusError{
+			Path:   path,
+			Status: resp.Status,
+			Code:   resp.StatusCode,
+			Body:   string(bytes.TrimSpace(snippet)),
+		}
 		c.failures.Add(1)
 		c.lastErr.Store(err.Error())
 		return err
@@ -454,19 +493,99 @@ func (c *Client) UploadEventBatch(ctx context.Context, deviceID string, events [
 	return out, nil
 }
 
-// UploadCwdContext is a graceful-degrade stub: the
-// /api/telemetry/cwd-context endpoint is not yet implemented server-side
-// (NEURA-646 follow-up). Returning EndpointNotFoundError lets the
-// cwd-resolver disable upload and fall back to local-only state — the
-// same code path that fires when the server returns 404 in production.
-func (c *Client) UploadCwdContext(ctx context.Context, entry cwdresolver.CwdContextEntry) error {
-	return cwdresolver.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/cwd-context"}
+// UploadGitContext ships one batch of resolved git contexts to
+// POST /api/telemetry/git-context. The caller (cwdresolver) keeps batches at
+// or under cwdresolver.MaxGitContextBatch; a larger slice is rejected here
+// rather than earning a guaranteed 413.
+//
+// Error mapping (the resolver's policy keys off these types):
+//
+//   - 404 -> cwdresolver.EndpointNotFoundError: old backend, disable.
+//   - 401/403 -> plain error: same as /events, keep the batch and retry on
+//     the next interval (a rotated key recovers without a restart).
+//   - other 4xx -> cwdresolver.PermanentUploadError: drop this batch.
+//   - 429/5xx -> already retried with backoff by postJSON; plain error.
+func (c *Client) UploadGitContext(ctx context.Context, deviceID, hostname string, entries []cwdresolver.GitContextEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if len(entries) > cwdresolver.MaxGitContextBatch {
+		return cwdresolver.PermanentUploadError{
+			Status: http.StatusRequestEntityTooLarge,
+			Body:   fmt.Sprintf("client refused batch of %d entries (max %d)", len(entries), cwdresolver.MaxGitContextBatch),
+		}
+	}
+	const path = "/api/telemetry/git-context"
+	var out GitContextResponse
+	err := c.postJSON(ctx, path, GitContextRequest{
+		DeviceID: deviceID,
+		Hostname: hostname,
+		Entries:  entries,
+	}, &out)
+	if err == nil {
+		return nil
+	}
+	var se *StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.Code == http.StatusNotFound:
+			return cwdresolver.EndpointNotFoundError{URL: c.baseURL + path}
+		case se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden:
+			return err
+		case se.Code >= 400 && se.Code < 500 && se.Code != http.StatusTooManyRequests:
+			return cwdresolver.PermanentUploadError{Status: se.Code, Body: se.Body}
+		}
+	}
+	return err
+}
+
+// CommitBatchRequest matches POST /api/telemetry/commits.
+type CommitBatchRequest struct {
+	Commits []commitlog.Commit `json:"commits"`
+}
+
+// CommitBatchResponse mirrors the server's 200 body.
+type CommitBatchResponse struct {
+	Accepted int `json:"accepted"`
+	Rejected int `json:"rejected"`
+}
+
+// UploadCommits ships one batch of commits to POST /api/telemetry/commits.
+// Error mapping (the commitlog tailer keys off these types):
+//
+//   - 404 -> commitlog.EndpointNotFoundError: route not deployed, pause.
+//   - 401/403 -> plain error: keep the offset, retry next poll.
+//   - other 4xx -> commitlog.PermanentUploadError: skip this batch.
+//   - 429/5xx (incl. the server's 503 "commit repo not available") ->
+//     already retried with backoff by postJSON; plain error, retried later.
+func (c *Client) UploadCommits(ctx context.Context, commits []commitlog.Commit) error {
+	if len(commits) == 0 {
+		return nil
+	}
+	const path = "/api/telemetry/commits"
+	var out CommitBatchResponse
+	err := c.postJSON(ctx, path, CommitBatchRequest{Commits: commits}, &out)
+	if err == nil {
+		return nil
+	}
+	var se *StatusError
+	if errors.As(err, &se) {
+		switch {
+		case se.Code == http.StatusNotFound:
+			return commitlog.EndpointNotFoundError{URL: c.baseURL + path}
+		case se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden:
+			return err
+		case se.Code >= 400 && se.Code < 500 && se.Code != http.StatusTooManyRequests:
+			return commitlog.PermanentUploadError{Status: se.Code, Body: se.Body}
+		}
+	}
+	return err
 }
 
 // UploadConductorSessionMeta is a graceful-degrade stub: the
 // /api/telemetry/conductor-session-meta endpoint is not yet implemented
-// server-side (NEURA-647 follow-up). Mirrors UploadCwdContext's policy so
-// the conductor reader degrades to local-only without code changes.
+// server-side (NEURA-647 follow-up). Returning EndpointNotFoundError lets the
+// conductor reader degrade to local-only without code changes.
 func (c *Client) UploadConductorSessionMeta(ctx context.Context, entry conductor.ConductorSessionMeta, idempotencyKey string) error {
 	return conductor.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/conductor-session-meta"}
 }

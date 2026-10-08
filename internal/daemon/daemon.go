@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
@@ -38,6 +39,7 @@ type Daemon struct {
 	srcByDir map[string]sources.Source
 	resolver *cwdresolver.Resolver
 	conduct  *conductor.Reader
+	commits  *commitlog.Tailer
 
 	// deviceID is the canonical Neura device_id stamped on every event
 	// batch. Empty until RegisterDevice succeeds; the server still
@@ -111,12 +113,22 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 	if cfg.StatePath != "" {
 		healthPath = filepath.Join(filepath.Dir(cfg.StatePath), "health.json")
 	}
+	// Stall window: N x the configured upload interval. A queue holding
+	// events with nothing shipped for that long is reported as "stalled"
+	// in health.json instead of quietly reading "ok".
+	stallAfter := time.Duration(queueStallFlushMultiplier) * cfg.UploadInterval
+	if stallAfter <= 0 {
+		stallAfter = queueDefaultStallAfter
+	}
 	d.queue = newFlushQueue(
 		flushQueueConfig{
-			FlushInterval:    cfg.FlushInterval,
-			MaxBatchBytes:    cfg.MaxBatchBytes,
-			MinFlushInterval: 800 * time.Millisecond,
-			HealthPath:       healthPath,
+			FlushInterval:     cfg.FlushInterval,
+			MaxBatchBytes:     cfg.MaxBatchBytes,
+			MaxBufferedBytes:  cfg.MaxBufferedBytes,
+			MaxBufferedEvents: cfg.MaxBufferedEvents,
+			MinFlushInterval:  800 * time.Millisecond,
+			StallAfter:        stallAfter,
+			HealthPath:        healthPath,
 		},
 		up,
 		store,
@@ -129,7 +141,12 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 		log,
 	)
 	if cfg.CwdResolver.Enabled {
-		resolver, err := buildResolver(cfg, log, up, srcs)
+		resolver, err := buildResolver(cfg, log, up, srcs, func() string {
+			if p := d.deviceID.Load(); p != nil {
+				return *p
+			}
+			return ""
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -145,6 +162,19 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 			return nil, err
 		}
 		d.conduct = reader
+	}
+	if cfg.CommitLog.Enabled && cfg.CommitLog.Path != "" {
+		tailer, err := commitlog.New(commitlog.Config{
+			Path:         cfg.CommitLog.Path,
+			PollInterval: time.Duration(cfg.CommitLog.PollSeconds) * time.Second,
+			Uploader:     up,
+			Store:        store,
+			Logger:       log,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.commits = tailer
 	}
 	return d, nil
 }
@@ -168,13 +198,37 @@ func buildSources(cfg *config.Config) []sources.Source {
 		}
 	}
 	out := []sources.Source{
-		{Name: "claude", Root: cfg.ClaudeRoot, Files: claudeFiles},
-		{Name: "codex", Root: cfg.CodexRoot, Files: codexFiles},
+		{
+			Name:           "claude",
+			Root:           cfg.ClaudeRoot,
+			Files:          claudeFiles,
+			MemoryDirNames: []string{"memory"},
+			ExtraRoots:     nonEmpty(sources.SiblingHomePath(cfg.ClaudeRoot, "memory")),
+		},
+		{
+			Name:         "codex",
+			Root:         cfg.CodexRoot,
+			Files:        codexFiles,
+			ExtraRoots:   nonEmpty(sources.SiblingHomePath(cfg.CodexRoot, "memories")),
+			MemoryStores: nonEmpty(sources.SiblingHomePath(cfg.CodexRoot, "memories_1.sqlite")),
+		},
 	}
 	if cfg.GrokRoot != "" {
-		out = append(out, sources.Source{Name: "grok", Root: cfg.GrokRoot})
+		out = append(out, sources.Source{
+			Name:           "grok",
+			Root:           cfg.GrokRoot,
+			ExtraBasenames: []string{"prompt_context.json"},
+			ExtraRoots:     nonEmpty(sources.SiblingHomePath(cfg.GrokRoot, "memory")),
+		})
 	}
 	return out
+}
+
+func nonEmpty(path string) []string {
+	if path == "" {
+		return nil
+	}
+	return []string{path}
 }
 
 func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Client) (*conductor.Reader, error) {
@@ -196,7 +250,7 @@ func buildConductorReader(cfg *config.Config, log *slog.Logger, up *uploader.Cli
 	})
 }
 
-func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source) (*cwdresolver.Resolver, error) {
+func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, srcs []sources.Source, deviceID func() string) (*cwdresolver.Resolver, error) {
 	roots := make([]string, 0, len(srcs))
 	for _, s := range srcs {
 		if s.Root != "" {
@@ -216,6 +270,12 @@ func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, sr
 		Uploader:        up,
 		Logger:          log,
 		TranscriptRoots: roots,
+		// Same hostname the device registers under (empty -> os.Hostname
+		// in both places), so the server can join a context to the
+		// session's device.
+		Hostname:       cfg.Hostname,
+		UploadInterval: cfg.UploadInterval,
+		DeviceID:       deviceID,
 	})
 }
 
@@ -245,7 +305,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.log.Info("source root missing, skipping", "name", s.Name, "root", s.Root)
 			}
 		}
+		for _, r := range s.ExtraRoots {
+			if _, err := os.Stat(r); err == nil {
+				roots = append(roots, r)
+			}
+		}
 		for _, f := range s.Files {
+			if _, err := os.Stat(filepath.Dir(f)); err == nil {
+				files = append(files, f)
+			}
+		}
+		for _, f := range s.MemoryStores {
 			if _, err := os.Stat(filepath.Dir(f)); err == nil {
 				files = append(files, f)
 			}
@@ -255,7 +325,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.log.Info("no telemetry sources yet; native session sync remains supervised")
 	}
 
-	w, err := watcher.New(d.log, roots, files)
+	w, err := watcher.New(d.log, roots, files, sources.ExtraBasenameSet(d.sources)...)
 	if err != nil {
 		return err
 	}
@@ -297,6 +367,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 			defer d.wg.Done()
 			if err := d.conduct.Start(ctx); err != nil {
 				d.log.Warn("conductor reader exited", "err", err)
+			}
+		}()
+	}
+
+	if d.commits != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			if err := d.commits.Start(ctx); err != nil {
+				d.log.Warn("commit log tailer exited", "err", err)
 			}
 		}()
 	}
@@ -473,7 +553,7 @@ func (d *Daemon) sweepUnsynced(ctx context.Context) {
 			}
 			prev, ok := d.store.Get(s.Name, p)
 			if ok && prev.SyncedOffset >= info.Size() &&
-				(!sources.IsSnapshot(p) ||
+				(!s.IsSnapshotPath(p) ||
 					(prev.MtimeUnix != 0 && prev.MtimeUnix == info.ModTime().UnixNano())) {
 				continue
 			}
@@ -530,12 +610,12 @@ func (d *Daemon) handlePath(ctx context.Context, path string, wait bool) {
 	// in place. A same-size rewrite must still re-ship so existing
 	// sessions pick up updated remotes / workflow status. Append-only
 	// JSONL is unchanged: offset >= size means nothing new.
-	if sources.IsSnapshot(path) && prev.MtimeUnix != mtime {
+	if src.IsSnapshotPath(path) && prev.MtimeUnix != mtime {
 		// mtime==0 is pre-upgrade state: force one reship so we stamp
 		// mtime. A same-size rewrite with a new mtime also resets.
 		prev.SyncedOffset = 0
 	}
-	if prev.SyncedOffset >= size && (!sources.IsSnapshot(path) || (prev.MtimeUnix != 0 && prev.MtimeUnix == mtime)) {
+	if prev.SyncedOffset >= size && (!src.IsSnapshotPath(path) || (prev.MtimeUnix != 0 && prev.MtimeUnix == mtime)) {
 		return
 	}
 
@@ -594,6 +674,9 @@ func (d *Daemon) shipRange(ctx context.Context, src sources.Source, path string,
 }
 
 func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string, start, fileEnd int64, inode uint64, mtime int64, wait bool) (next int64, accepted bool, err error) {
+	if src.IsMemoryPath(path) {
+		return d.shipMemoryStat(ctx, src, path, fileEnd, inode, mtime, wait)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return start, false, err
@@ -643,12 +726,11 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 	buf = buf[:cut+1]
 
 	// Hand the freshly-read bytes to the cwd resolver before we ship —
-	// this is the inline trigger that catches cwds while their dirs are
-	// still likely to exist on disk. Even though the resolver no longer
-	// uploads (server endpoint pending), the local state file still
-	// powers future server-side enrichment when NEURA-646 lands.
+	// this is the inline trigger that catches cwds and touched file paths
+	// while their dirs are still likely to exist on disk. The resolver
+	// batches the resolved git contexts to /api/telemetry/git-context.
 	if d.resolver != nil {
-		d.resolver.Observe(buf)
+		d.resolver.ObserveFile(path, buf)
 	}
 
 	tool, ok := toolFromSourceName(src.Name)
@@ -719,6 +801,48 @@ func (d *Daemon) shipWindow(ctx context.Context, src sources.Source, path string
 		return start, false, nil
 	}
 	return endOffset, true, nil
+}
+
+func (d *Daemon) shipMemoryStat(ctx context.Context, src sources.Source, path string, size int64, inode uint64, mtime int64, wait bool) (next int64, accepted bool, err error) {
+	tool, ok := toolFromSourceName(src.Name)
+	if !ok {
+		return size, true, nil
+	}
+	ident := src.MemoryIdentity(path)
+	ev, err := parser.StatMemoryFile(
+		tool,
+		ident.SessionID,
+		path,
+		ident.Rel,
+		ident.Scope,
+		ident.Role,
+		ident.ProjectKey,
+		size,
+		mtime,
+		src.IsMemoryStore(path),
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	env := eventEnvelope{
+		Event:     ev,
+		Source:    src.Name,
+		Path:      path,
+		Inode:     inode,
+		FileSize:  size,
+		MtimeUnix: mtime,
+		EndOffset: size,
+	}
+	if wait {
+		if err := d.queue.PushWait(ctx, []eventEnvelope{env}); err != nil {
+			return 0, false, err
+		}
+		return size, true, nil
+	}
+	if !d.queue.tryPush([]eventEnvelope{env}) {
+		return 0, false, nil
+	}
+	return size, true, nil
 }
 
 // toolFromSourceName maps the daemon's source name to the parser's Tool

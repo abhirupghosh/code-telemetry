@@ -1,0 +1,8 @@
+{"ts":"2026-08-15T18:48:39.761Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2026-08-15T18:48:40.102Z","type":"turn_started","session_id":"01a0028c-5fa5-7b70-bac8-d64774207fe8","turn_number":0,"model_id":"grok-4.6"}
+{"ts":"2026-08-15T18:48:41.008Z","type":"tool_started","tool_name":"read_file"}
+{"ts":"2026-08-15T18:48:41.093Z","type":"permission_resolved","tool_name":"read_file","decision":"allow","wait_ms":0}
+{"ts":"2026-08-15T18:48:41.117Z","type":"tool_completed","tool_name":"read_file","duration_ms":17,"outcome":"success","tool_call_id":"call-6a869790-0"}
+{"type":"phase_changed","phase":"waiting_for_model"}
+{"ts":"2026-08-15T18:48:44Z","type":"first_token"}
+{"ts":"2026-08-15T18:48:45.331Z","type":"mcp_server_connected","server_name":"gbrain","transport":"http","tool_count":101,"duration_ms":145}

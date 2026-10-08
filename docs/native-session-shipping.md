@@ -108,19 +108,22 @@ not prove any particular session exists or can be continued. The CLI owns
 stable snapshot capture, exact Git binding, payload/file limits, rejection
 of secrets/unsafe config, identity checks and upload auditing.
 
-The Linux service keeps its existing sandbox. It exposes default native
-roots, daemon/runtime directories and `~/code` / `~/repos` read-only.
-Other workspaces require a read-only `BindReadOnlyPaths=` drop-in, including
-linked worktree Git metadata paths. Do not disable the sandbox. Native
+The Linux service keeps the upstream whole-HOME read-only bind for physical
+Git-context resolution, plus explicit default native and managed CLI inputs.
+All upstream `InaccessiblePaths=` credential exclusions remain in force;
+only daemon state/cache are writable under HOME. Git metadata outside HOME
+requires an approved read-only `BindReadOnlyPaths=` drop-in. Never unhide
+credential stores or disable the sandbox to make a Git binding succeed. Native
 snapshot shipping never uploads repository/worktree content; repositories
 remain in Git. Custom telemetry source roots are **not** automatically
 forwarded as arbitrary native CLI roots.
 
 ### Relocated native stores in systemd
 
-An eligible relocated native store also needs an explicit **read-only**
-systemd deployment drop-in: preserving its selector does not make the path
-visible through `ProtectHome=tmpfs`. For example,
+Eligible relocated stores under HOME are already covered by its read-only
+bind, unless hidden by the credential exclusions. Use an approved deployment
+drop-in to set selectors and, when needed, add an explicit **read-only** mount.
+For example,
 `~/.config/systemd/user/code-telemetry.service.d/native-roots.conf` can contain:
 
 ```ini
@@ -135,9 +138,9 @@ Use the actual existing, nonsymlink store paths under the employee's HOME,
 and include only the providers being relocated. If selectors already come
 from approved service enrollment, the drop-in only needs the corresponding
 `BindReadOnlyPaths=` entries. These entries add to the unit's existing
-read-only binds; do not reset them, expose all of HOME, add writable native
-store mounts or disable the sandbox. Git workspace/linked-worktree metadata
-outside the existing binds still needs its own explicit read-only entries.
+read-only binds; do not reset them, remove credential exclusions, add writable
+native store mounts or disable the sandbox. Git workspace/linked-worktree
+metadata outside HOME still needs its own explicit read-only entries.
 Apply and reload/restart the service only through the approved deployment
 process. The shipped unit's sandbox remains unchanged.
 
