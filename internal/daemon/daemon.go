@@ -19,6 +19,7 @@ import (
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
 	"github.com/abhirupghosh/code-telemetry/internal/parser"
+	"github.com/abhirupghosh/code-telemetry/internal/sessionsync"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
 	"github.com/abhirupghosh/code-telemetry/internal/spawnedges"
 	"github.com/abhirupghosh/code-telemetry/internal/sqltailer"
@@ -279,6 +280,21 @@ func buildResolver(cfg *config.Config, log *slog.Logger, up *uploader.Client, sr
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	nativeSync := sessionsync.New(sessionsync.Config{
+		CLIPath:    os.Getenv("CODE_TELEMETRY_NEURA_CLI"),
+		BaseURL:    d.cfg.NeuraBaseURL,
+		Token:      d.cfg.APIKey,
+		HealthPath: filepath.Join(filepath.Dir(d.cfg.StatePath), "sessions-health.json"),
+	}, d.log)
+	nativeDone := make(chan struct{})
+	go func() {
+		defer close(nativeDone)
+		nativeSync.Run(ctx)
+	}()
+	defer func() { cancel(); <-nativeDone }()
+
 	var roots []string
 	var files []string
 	for _, s := range d.sources {
@@ -306,7 +322,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	if len(roots) == 0 && len(files) == 0 {
-		return errors.New("no source roots present on this machine")
+		d.log.Info("no telemetry sources yet; native session sync remains supervised")
 	}
 
 	w, err := watcher.New(d.log, roots, files, sources.ExtraBasenameSet(d.sources)...)

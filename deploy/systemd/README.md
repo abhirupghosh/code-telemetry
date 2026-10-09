@@ -3,13 +3,20 @@
 The `code-telemetry.service` unit runs the daemon as a per-user systemd
 service. No root required.
 
+Native-session shipping is mandatory and supervised by the Go daemon.
+Process status alone is not native shipping health; inspect
+`~/.local/state/code-telemetry/sessions-health.json` separately from the
+existing queue health. See [shipping prerequisites](../../docs/native-session-shipping.md).
+
 ## Install + enable
 
 ```sh
 # From the repo root:
-./scripts/install.sh
+NEURA_CLI_BUNDLE=/absolute/path/to/approved/bundle \
+NEURA_CLI_LOCK_SHA256=<approved-lock-sha256> ./scripts/install.sh
 
 # Or by hand:
+# First install the approved CLI bundle and complete personal service enrollment.
 mkdir -p ~/.config/systemd/user
 cp deploy/systemd/code-telemetry.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -72,7 +79,8 @@ The unit applies a deliberately conservative set of restrictions:
 | `ProtectSystem=strict` + `ProtectHome=tmpfs` + `Bind(ReadOnly)?Paths=...` | See "Sandboxing model" below. |
 | `NoNewPrivileges=true` | Cannot gain privileges via setuid binaries. |
 | `PrivateTmp=true` | Private `/tmp` namespace. |
-| `EnvironmentFile=-...` (leading `-`) | Env file is optional — daemon starts even if it's missing. |
+| `EnvironmentFile=-...` (leading `-`) | Legacy enrolled env file is optional; daemon still requires a personal API key from its enrolled configuration/service environment. |
+| `KillMode=mixed`, `TimeoutStopSec=25s` | Main process stops the sync child gracefully; systemd kills leftover cgroup processes on timeout. |
 
 ## Memory ceilings
 
@@ -137,7 +145,9 @@ needs. The relevant block from the unit:
 ProtectHome=tmpfs
 
 # Read-only inputs: transcript sources + config.
-BindReadOnlyPaths=%h/.claude %h/.codex %h/.config/code-telemetry
+BindReadOnlyPaths=-%h/.claude -%h/.codex -%h/.grok %h/.config/code-telemetry
+BindReadOnlyPaths=%h/.local/bin %h/.local/share/code-telemetry
+BindReadOnlyPaths=%h
 
 # Read-write outputs: durable state DB + cache.
 BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
@@ -147,6 +157,14 @@ ReadWritePaths=%t
 
 - `%h/.claude` — Claude Code transcript JSONL files (read).
 - `%h/.codex` — Codex CLI session DB + JSONL (read).
+- `%h/.grok` — Grok native histories (read).
+- `%h/.local/bin` — Go binary (read/execute).
+- `%h/.local/share/code-telemetry` — CLI and managed Python runtime (read/execute).
+- `%h` — whole-HOME read-only view for physical Git-context and native bindings.
+  All unit `InaccessiblePaths=` credential exclusions still apply. The `-`
+  prefix makes absent provider paths optional. Git metadata outside HOME
+  needs an approved **read-only** drop-in; inaccessible Git bindings are
+  omissions, never fabricated commits. Never remove credential exclusions.
 - `%h/.config/code-telemetry` — `config.json` + optional `env` file (read).
 - `%h/.local/state/code-telemetry` — the daemon's SQLite state DB (write).
 - `%h/.cache/code-telemetry` — Codex SQLite snapshots + scratch (write).
@@ -179,10 +197,9 @@ Common failures and fixes:
 - `Failed to set up mount namespacing: ... No such file or directory` —
   one of the `BindPaths=` directories doesn't exist. Run the `mkdir -p`
   command above.
-- `Failed to set up mount namespacing: ... Read-only file system` — you're
-  on systemd < 247. Upgrade your distro or, as a stopgap, remove
-  `ProtectHome=tmpfs` and revert to `ProtectHome=read-only` (accepting the
-  reliability regression).
+- `Failed to set up mount namespacing: ... Read-only file system` — check
+  the supported systemd version and required mounts; upgrade the distro
+  rather than disabling the sandbox.
 - `code-telemetry: No such file or directory` — the binary isn't at
   `~/.local/bin/code-telemetry`. Re-run `./scripts/install.sh`.
 
@@ -196,7 +213,8 @@ you shouldn't be able to:
 systemd-run --user --pty --unit=code-telemetry-test \
   -p ProtectSystem=strict \
   -p ProtectHome=tmpfs \
-  -p BindReadOnlyPaths="$HOME/.claude $HOME/.codex $HOME/.config/code-telemetry" \
+  -p BindReadOnlyPaths="$HOME -$HOME/.claude -$HOME/.codex -$HOME/.grok $HOME/.config/code-telemetry $HOME/.local/bin $HOME/.local/share/code-telemetry" \
+  -p InaccessiblePaths="-$HOME/.ssh -$HOME/.aws -$HOME/.gnupg -$HOME/.azure -$HOME/.kube -$HOME/.docker -$HOME/.config/gh -$HOME/.config/gcloud -$HOME/.password-store -$HOME/.netrc -$HOME/.git-credentials -$HOME/.pgpass" \
   -p BindPaths="$HOME/.local/state/code-telemetry $HOME/.cache/code-telemetry" \
   bash
 
@@ -217,6 +235,9 @@ If `touch ~/.local/state/code-telemetry/should-work` fails with `EROFS` or
 The daemon reads `~/.config/code-telemetry/config.json` (path overridable via
 `$CODE_TELEMETRY_CONFIG`, which the unit sets explicitly). Secrets like
 `CODE_TELEMETRY_API_KEY` live in `~/.config/code-telemetry/env` so the JSON
-config can stay shareable.
+config can stay shareable. This remains a legacy enrollment compatibility
+path, not a new secret-provisioning mechanism. New credentials belong in
+Infisical through the existing approved personal service integration; the
+installer never prompts for or saves a new API token.
 
 See the top-level README for the full config schema.
