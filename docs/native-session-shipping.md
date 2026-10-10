@@ -16,7 +16,14 @@ this daemon. Enrichment flags do not gate native shipping.
   server every upload fails. `scripts/install-neura-cli.sh` checks this before
   activating a CLI: an unauthenticated `GET` on the POST-only
   `/api/employee/sessions/v2/uploads` route must answer `405` (a server
-  without the route answers `404`). No token is read or sent, nothing is
+  without the route answers `404`). Before rollout the release owner also
+  confirms the API **and** worker `/health` bodies report
+  `components.native_sessions.status: "ok"`; `degraded` (for example
+  `session_state_key_missing` or `object_storage_unconfigured`) means
+  native uploads cannot complete, and the watcher reports
+  `shipping_failed` until the server configuration is fixed. `/health`
+  itself stays `200`/`"ok"` either way, so check the component, not the
+  status code. No token is read or sent, nothing is
   created, redirects and proxies are not followed, and any other answer
   refuses the install. The URL comes from `CODE_TELEMETRY_NEURA_URL`, then
   the enrolled env file, then `config.json`, then the production default,
@@ -31,6 +38,11 @@ this daemon. Enrichment flags do not gate native shipping.
   counter protocol below and the version-two transport (the installer
   refuses a bundle without `neura.sessions.capture.SpooledSnapshot` and
   `neura.sessions.envelope`; it only imports them, nothing is captured).
+  The #444 lock includes `zstandard` (a compiled extension, used to read
+  Codex's compressed rollouts), so the wheelhouse needs the
+  platform-specific `zstandard` wheel for every target OS/architecture;
+  the installer never builds from source, and a bundle without it fails
+  the import check above.
   Neura owns the package and the release artifact.
 - Independently approved `NEURA_CLI_LOCK_SHA256` for that lock file. Do not
   trust a digest merely supplied by the same untrusted download.
@@ -193,16 +205,40 @@ sessions were skipped" and nothing more. With #444:
   repository with no commit uploads with `workspace: none` and is labeled
   `NO REPOSITORY STATE` everywhere a recipient sees it; it continues in an
   empty scratch directory, never a worktree. Claude permission modes are
-  carried as recorded and shown before launch. Codex policy records travel
-  in the rollout, and every Codex fork launches with explicit recipient
-  sandbox/approval flags so the source's policy is not inherited. None of
-  this changes the daemon: it still only counts.
+  carried as recorded and shown before launch, as are the skill/command
+  tool grants their history records (labeled `TOOL GRANTS`). Codex policy
+  records travel in the rollout, and every imported Codex session launches
+  only through a generated recipient-policy launcher at
+  `<CODEX_HOME>/bin/codex` inside the recipient's isolated import, which
+  always applies the recipient sandbox/approval flags, so the source's policy
+  is not inherited. That launcher exists only on the machine that runs
+  `sessions pull`/`continue`; the watcher never imports or launches
+  anything. None of this changes the daemon: it still only counts.
+- Codex compresses a rollout it has not touched for seven days to
+  `rollout-*.jsonl.zst` and deletes the plain file. The #444 CLI captures
+  those as well, streaming the decompressed JSONL under the canonical
+  `.jsonl` path (same snapshot identity as the uncompressed rollout), with
+  hard output caps: a corrupt, truncated or zip-bomb-shaped file is an
+  omission (`unsupported_schema` or `payload_too_large`), never a partial
+  upload. The first backfill after upgrading therefore ships older Codex
+  sessions that earlier CLIs silently ignored. The daemon needs nothing for
+  this: it has no native path allowlist (the CLI owns discovery), the
+  existing read-only `~/.codex` bind already covers the compressed siblings,
+  and decompression is streamed and bounded inside the child, so the memory
+  budget above is unchanged.
 - `transport_upgrade_required` is a server answer to a **version-one** CLI
   pulling a snapshot stored with the version-two transport. The daemon's
   watcher never pulls, so it never sees it; it means an employee should
   upgrade the CLI they use for `sessions pull`/`continue`.
 - An older server without the `/v2` routes makes every upload fail
   (`shipping_failed`). The installer's server check exists to prevent that.
+  The CLI negotiates the native-session wire (`Neura-Session-Wire: 2` on
+  every request); a server whose `/v2` routes are missing (an unstamped
+  `404`) is reported as `server_upgrade_required` instead of "not found". In watch mode that counts one failure and
+  ends the poll early (nothing else could upload), so health shows
+  `shipping_failed` and the next poll retries; the daemon needs no change.
+  Older CLIs that do not send the header keep working against an upgraded
+  server: they simply do not see records they cannot parse.
 
 To see per-session codes, run `neura sessions sync` once without `--watch`
 under the same personal identity; it prints one safe code per omission to
