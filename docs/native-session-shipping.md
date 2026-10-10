@@ -185,7 +185,18 @@ sessions were skipped" and nothing more. With #444:
   to be skipped for token-shaped text now upload.
 - Remaining omission causes are the CLI's: unsupported provider schema or
   version, a session over the limits above, missing native dependencies,
-  unstable or dirty capture, unsafe paths and inaccessible Git bindings.
+  unstable or dirty capture, unsafe paths and Git failures other than "no
+  repository" (for example a repository without an `origin` remote).
+- Per the founder decisions recorded in neura #444, three former
+  omission causes now upload instead. A session whose recorded working
+  directory no longer exists, is not inside a Git work tree, or is a
+  repository with no commit uploads with `workspace: none` and is labeled
+  `NO REPOSITORY STATE` everywhere a recipient sees it; it continues in an
+  empty scratch directory, never a worktree. Claude permission modes are
+  carried as recorded and shown before launch. Codex policy records travel
+  in the rollout, and every Codex fork launches with explicit recipient
+  sandbox/approval flags so the source's policy is not inherited. None of
+  this changes the daemon: it still only counts.
 - `transport_upgrade_required` is a server answer to a **version-one** CLI
   pulling a snapshot stored with the version-two transport. The daemon's
   watcher never pulls, so it never sees it; it means an employee should
@@ -229,8 +240,9 @@ Claude multi-file sessions (`subagents/`, `tool-results/`, all under the
 already readable `~/.claude/projects`) and moves exact provider version pins
 to minimum floors, and needs no daemon change. No promise of
 universal provider/version coverage is made. Missing history, unsupported
-schemas, dirty or incomplete native state and inaccessible Git repositories
-must surface as omissions/failures through the CLI. A successful zero-upload
+schemas, dirty or incomplete native state and unusable Git bindings (other
+than "no repository", which uploads labeled) must surface as omissions or
+failures through the CLI. A successful zero-upload
 poll alone does not prove any particular session exists or can be
 continued. The CLI owns stable snapshot capture, exact Git binding,
 payload/file limits, rejection of unsafe config (hooks, MCP servers,
@@ -255,8 +267,10 @@ All upstream `InaccessiblePaths=` credential exclusions remain in force;
 only daemon state/cache are writable under HOME. The CLI's staging spool is
 inside the existing state bind, so the version-two transport added no
 writable path, no network permission and no credential exposure. Git metadata outside HOME
-requires an approved read-only `BindReadOnlyPaths=` drop-in. Never unhide
-credential stores or disable the sandbox to make a Git binding succeed. Native
+requires an approved read-only `BindReadOnlyPaths=` drop-in; without it such a
+session uploads labeled `NO REPOSITORY STATE` instead of with its exact
+commit. Never unhide credential stores or disable the sandbox to make a Git
+binding succeed. Native
 snapshot shipping never uploads repository/worktree content; repositories
 remain in Git. Custom telemetry source roots are **not** automatically
 forwarded as arbitrary native CLI roots.

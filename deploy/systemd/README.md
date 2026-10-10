@@ -174,8 +174,10 @@ ReadWritePaths=%t
 - `%h` — whole-HOME read-only view for physical Git-context and native bindings.
   All unit `InaccessiblePaths=` credential exclusions still apply. The `-`
   prefix makes absent provider paths optional. Git metadata outside HOME
-  needs an approved **read-only** drop-in; inaccessible Git bindings are
-  omissions, never fabricated commits. Never remove credential exclusions.
+  needs an approved **read-only** drop-in. Without one, a repository the
+  sandbox hides looks like a missing directory to the CLI, so the session
+  uploads labeled `NO REPOSITORY STATE` (no Git binding, never a fabricated
+  commit) rather than with its exact commit. Never remove credential exclusions.
 - `%h/.config/code-telemetry` — `config.json` + optional `env` file (read).
 - `%h/.local/state/code-telemetry`: the daemon's SQLite state DB and health
   files, plus `native-spool/`, the Neura CLI's private (0700) staging area for
