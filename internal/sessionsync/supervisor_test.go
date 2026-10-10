@@ -18,7 +18,10 @@ import (
 
 func testSupervisor(t *testing.T) *Supervisor {
 	t.Helper()
-	return New(Config{BaseURL: "https://neura.invalid", Token: "disposable-personal-token", HealthPath: filepath.Join(t.TempDir(), "sessions-health.json")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := New(Config{BaseURL: "https://neura.invalid", Token: "disposable-personal-token", HealthPath: filepath.Join(t.TempDir(), "sessions-health.json")}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// Never let the host's real free space decide a unit test.
+	s.freeBytes = func(string) (int64, error) { return 1 << 40, nil }
+	return s
 }
 
 func TestCommandUsesEnvironmentNotCredentialsInArgv(t *testing.T) {
@@ -63,6 +66,8 @@ func TestCommandUsesEnvironmentNotCredentialsInArgv(t *testing.T) {
 		}
 	}
 	want := safe
+	// The inherited TMPDIR is replaced by the daemon-owned private spool.
+	want["TMPDIR"] = s.cfg.SpoolDir
 	want["NEURA_API_TOKEN"] = s.cfg.Token
 	want["NEURA_API_URL"] = s.cfg.BaseURL
 	want["PYTHONUNBUFFERED"] = "1"

@@ -121,7 +121,11 @@ The script will:
 
 1. Verify the CLI lock digest, install a pinned managed interpreter and
    hash-checked wheels offline, and verify local `sessions sync --help`.
-   No provider session is launched by installation.
+   Refuse a bundle without the version-two native-session transport, and
+   refuse to activate it unless the configured Neura server already serves
+   the `/v2` session routes (unauthenticated route probe, see
+   [native-session shipping](docs/native-session-shipping.md)). Deploy the
+   server first. No provider session is launched by installation.
 2. Build/install the Go daemon to `~/.local/bin/code-telemetry`.
 3. Preserve existing configuration/enrollment. New JSON configuration is
    mode 0600 and contains no API token. Git-context upload defaults ON;
@@ -165,7 +169,10 @@ State files live under `~/.local/state/code-telemetry/`:
 - `cwd-context.json` — TTL'd cache of resolved cwd → git context.
 - `health.json` — telemetry queue pressure, failures and stall detection.
 - `sessions-health.json` — native CLI process state, safe poll counters,
-  retry delay and last-report timestamp (mode 0600, beside `state.json`).
+  retry delay, last-report timestamp, staged bytes and staging free space
+  (mode 0600, beside `state.json`).
+- `native-spool/`: the CLI's private staging area for one native snapshot
+  in flight (up to 512 MiB; keep 1 GiB free). Emptied by the daemon.
 
 State and health are persisted independently; a healthy telemetry queue
 does not imply healthy native shipping. Keep offset stores across upgrades

@@ -101,6 +101,14 @@ bash "$REPO_ROOT/scripts/install-neura-cli.sh"
 # ---------------------------------------------------------------------------
 mkdir -p "$BIN_DIR" "$CFG_DIR" "$UNIT_DIR" "$STATE_DIR" "$CACHE_DIR"
 
+# The Neura CLI stages up to one 512 MiB native snapshot at a time in
+# $STATE_DIR/native-spool. The daemon will not start it below 1 GiB free
+# (sessions-health.json code disk_space_low); say so now rather than later.
+spool_free_kib="$(df -Pk "$STATE_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+if [[ "$spool_free_kib" =~ ^[0-9]+$ ]] && (( spool_free_kib < 1048576 )); then
+  warn "less than 1 GiB free under $STATE_DIR; native-session shipping pauses (disk_space_low) until space is freed."
+fi
+
 if [[ -x "$REPO_ROOT/bin/code-telemetry" ]]; then
   log "==> using prebuilt binary at $REPO_ROOT/bin/code-telemetry"
 else

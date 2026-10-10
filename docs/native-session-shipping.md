@@ -9,19 +9,41 @@ this daemon. Enrichment flags do not gate native shipping.
 
 - macOS or Linux; personal Neura token belonging to a verified active
   employee. Shared/service tokens are not permitted by the session service.
-- A Neura server with native-session routes and encryption configured by
-  the release owner. The daemon neither provisions nor verifies that server.
+- A Neura server with the **version-two** native-session routes
+  (`/api/employee/sessions/v2/...`, neura #444), object storage and
+  encryption configured by the release owner. **Deploy the server before the
+  CLI.** The version-two CLI uploads only through `/v2`, so against an older
+  server every upload fails. `scripts/install-neura-cli.sh` checks this before
+  activating a CLI: an unauthenticated `GET` on the POST-only
+  `/api/employee/sessions/v2/uploads` route must answer `405` (a server
+  without the route answers `404`). No token is read or sent, nothing is
+  created, redirects and proxies are not followed, and any other answer
+  refuses the install. The URL comes from `CODE_TELEMETRY_NEURA_URL`, then
+  the enrolled env file, then `config.json`, then the production default,
+  the same precedence the daemon uses. On a fresh install against a
+  non-production server, export `CODE_TELEMETRY_NEURA_URL` so the check
+  probes the server you will enroll with (the CLI is installed before the
+  interactive URL prompt).
 - An approved platform-compatible CLI bundle: `requirements.lock` with
   exact versions and SHA256 hashes for **every** wheel dependency, and
   `wheels/` containing those wheels, including the package with the `neura`
-  entry point. The package must implement `sessions sync --watch` and the
-  counter protocol below. Neura owns the package and the release artifact.
+  entry point. The package must implement `sessions sync --watch`, the
+  counter protocol below and the version-two transport (the installer
+  refuses a bundle without `neura.sessions.capture.SpooledSnapshot` and
+  `neura.sessions.envelope`; it only imports them, nothing is captured).
+  Neura owns the package and the release artifact.
 - Independently approved `NEURA_CLI_LOCK_SHA256` for that lock file. Do not
   trust a digest merely supplied by the same untrusted download.
 - Approved uv 0.12.23 executable. The installer installs/verifies a uv-managed
   Python 3.12.12 interpreter in its own managed directory; no system Python
   is assumed. Interpreter download needs network access. Package installation
   is offline, wheel-only and hash-required; no source builds or PyPI fallback.
+- At least 1 GiB free on the filesystem holding the daemon state directory
+  (see "Disk" below). The installer warns when there is less.
+- Direct outbound HTTPS from the CLI to the Neura API origin **and** to the
+  presigned object-storage host (Cloudflare R2). The CLI ignores proxy
+  environment for both, so a network that only allows traffic through a
+  proxy cannot ship native sessions.
 - Existing secure personal service enrollment. This installer never stores
   a new token. Infisical remains the secret source; retain the enrolled service
   integration. Legacy config/env files remain readable for compatibility.
@@ -42,9 +64,11 @@ fixture. It is not a disable switch; a bad path stays unhealthy and retries.
 For systemd an alternate path/runtime must also be exposed read-only.
 
 The child receives `NEURA_API_TOKEN` from daemon `APIKey` and `NEURA_API_URL`
-from `NeuraBaseURL`. Neither goes in argv. Only HOME, PATH, TMPDIR, locale,
-TLS certificate paths and the non-secret `CLAUDE_CONFIG_DIR`, `CODEX_HOME`
-and `GROK_HOME` path selectors are inherited, plus `PYTHONUNBUFFERED=1`.
+from `NeuraBaseURL`. Neither goes in argv. Only HOME, PATH, locale, TLS
+certificate paths and the non-secret `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
+`GROK_HOME` path selectors are inherited, plus `PYTHONUNBUFFERED=1`. `TMPDIR`
+is **not** inherited: it is set to the daemon-owned private spool (see
+"Disk" below).
 Unset or empty selectors retain the default `~/.claude`, `~/.codex` and
 `~/.grok` roots. The Neura CLI still requires native roots to be absolute,
 within HOME and free of symlinks; forwarding a selector does not bypass
@@ -52,6 +76,67 @@ those checks. Provider credential/configuration environment variables,
 hooks and unrelated secrets are not forwarded. Child stderr and
 unrecognized stdout are discarded, never logged or persisted. Generic
 error codes intentionally omit child error bytes.
+
+## Transport and limits
+
+The version-two transport (neura #444) replaced inline base64 JSON
+uploads. Per snapshot the CLI:
+
+1. captures the stable native file set into a private (0700) staging
+   directory under `TMPDIR`, keeping only the manifest (paths, sizes,
+   SHA-256) in memory;
+2. sends the manifest to `POST /api/employee/sessions/v2/uploads` on the
+   Neura API with the personal token;
+3. for each artifact, gets a presigned PUT URL (exact signed
+   Content-Length, five minute lifetime), encrypts the file client-side
+   (AES-256-GCM, 1 MiB chunks, per-snapshot data key) and streams the
+   ciphertext **directly to object storage**, without the Neura token; the
+   server re-reads the object and verifies length and hash;
+4. finalizes; the server re-verifies everything before recording the
+   immutable snapshot;
+5. deletes the staging directory before capturing the next snapshot.
+
+| Limit | Version one | Version two |
+|---|---|---|
+| Artifacts per snapshot | 32 | 2048 |
+| Bytes per artifact | 1 MiB | 64 MiB |
+| Bytes per snapshot | 4 MiB | 512 MiB |
+
+Sessions over these limits are omissions, not partial uploads. Large
+sessions take correspondingly longer: a 512 MiB snapshot needs about an
+hour at 1.2 Mbit/s of upload bandwidth. Repository/worktree content is
+still never uploaded.
+
+### Disk
+
+The child's `TMPDIR` is `native-spool` beside `sessions-health.json`
+(default `~/.local/state/code-telemetry/native-spool`). The daemon creates
+it 0700, refuses a symlink or a directory owned by another user
+(`spool_unavailable`), and empties it before every launch and after every
+child exit, because a killed CLI cannot delete its own staging directory.
+It is deliberately not `/tmp`: the systemd unit's private `/tmp` is often
+tmpfs, which would count staged bytes against the unit's memory limit.
+
+The CLI stages at most one snapshot (512 MiB) at a time. The daemon keeps a
+**1 GiB free-space floor** on that filesystem: it checks before every
+launch and every 30 seconds while the child runs, counting the child's own
+staged bytes as reclaimable so a large staging never trips the floor by
+itself. Below the floor the child is not started, or is stopped and its
+staging removed, and health reports `disk_space_low` with the usual retry
+backoff. If free space cannot be measured, shipping proceeds and the daemon
+logs `disk_check_failed`.
+
+### Memory
+
+Capture still reads and JSON-parses one whole artifact. Measured with the
+#444 CLI on synthetic 62 MiB Claude/Codex sessions, the child peaked at
+300-530 MiB RSS. Under systemd the child shares the unit's memory cgroup,
+so the unit budgets 512 MiB for the daemon plus 640 MiB for the child
+(`MemoryHigh=1152M`, `MemoryMax=1536M`). The daemon raises the child's
+`oom_score_adj` so a kernel OOM kill picks the child, and the unit sets
+`OOMPolicy=continue` so that kill does not stop the daemon: health reports
+`watch_killed` and the child is relaunched with backoff. launchd agents
+have no memory limit.
 
 ## Health and retry
 
@@ -63,17 +148,54 @@ still describes the existing event queue; do not confuse it with native sync.
 |---|---|
 | `starting`, `awaiting_report` | Process startup is not proof of shipping. |
 | `cli_missing`, `start_failed`, `configuration_invalid` | Launch cannot succeed; retrying. |
+| `spool_unavailable` | The private staging directory is not a 0700 directory owned by this user; retrying. |
+| `disk_space_low` | Less than 1 GiB free for staging; the child is not running; retrying. |
 | `sync_ok` | The last recognized poll had zero failures/omissions. |
 | `omissions` | CLI reported skipped state; coverage is incomplete. |
 | `shipping_failed` | CLI reported upload/capture failures. |
-| `report_stale` | No recognized poll in two minutes; health cannot be asserted. |
+| `report_stale` | No recognized poll and no staging activity within the freshness window (below); health cannot be asserted. |
 | `watch_failed`, `watch_exited` | Watcher exited unexpectedly, even if exit code was zero. |
+| `watch_killed` | Watcher was SIGKILLed by something other than the daemon, almost always the kernel OOM killer. |
 | `stopped` | Daemon stopped its transport; not shipping. |
 
+Freshness: one poll can now take far longer than two minutes, because it may
+capture and upload several large snapshots. Changes in the spool (a new
+staging directory, bytes being written, a staging directory deleted) count
+as progress. Health turns `report_stale` after two minutes without a poll
+or any spool change while nothing is staged, or after one hour without
+either while a snapshot is staged (a single upload that slow, or a wedged
+child). Staleness never kills the child.
+
 Health includes `process`, `healthy`, `attempts`, `retry_seconds`,
-`updated_at`, `last_report_at`, and last-poll `uploaded`/`skipped`/`failed`
-counters. Files are bounded, mode 0600 and replaced atomically. Failed
-health writes emit only `health_write_failed` to the daemon log.
+`updated_at`, `last_report_at`, last-poll `uploaded`/`skipped`/`failed`
+counters, `staged_bytes` (bytes the child currently holds in the spool;
+nonzero means a capture or upload is in flight) and `spool_free_bytes` (last
+measured free space for staging). Files are bounded, mode 0600 and replaced
+atomically. Failed health writes emit only `health_write_failed` to the
+daemon log.
+
+### Interpreting omissions and failures
+
+In watch mode the CLI prints only the counters, never per-session codes, so
+the daemon cannot tell omission causes apart; `omissions` means "some
+sessions were skipped" and nothing more. With #444:
+
+- `secret_detected` no longer occurs. Native content is **not**
+  secret-scanned (see "Coverage and safety limits"), so sessions that used
+  to be skipped for token-shaped text now upload.
+- Remaining omission causes are the CLI's: unsupported provider schema or
+  version, a session over the limits above, missing native dependencies,
+  unstable or dirty capture, unsafe paths and inaccessible Git bindings.
+- `transport_upgrade_required` is a server answer to a **version-one** CLI
+  pulling a snapshot stored with the version-two transport. The daemon's
+  watcher never pulls, so it never sees it; it means an employee should
+  upgrade the CLI they use for `sessions pull`/`continue`.
+- An older server without the `/v2` routes makes every upload fail
+  (`shipping_failed`). The installer's server check exists to prevent that.
+
+To see per-session codes, run `neura sessions sync` once without `--watch`
+under the same personal identity; it prints one safe code per omission to
+stderr (it also uploads what it can, like the watcher).
 
 Retries continue while the daemon runs, with exponential delays from five
 seconds to five minutes. No permanent retry-exhaustion/false-success state
@@ -93,25 +215,46 @@ Each watch poll must print and flush one JSON line like:
 All three fields must be nonnegative integers. Lines larger than 4096 bytes,
 malformed objects and other output are ignored. Only these numeric counters
 are retained; additional fields/native data/error details are never retained.
-Polls should be more frequent than the two-minute health freshness limit.
+The CLI reports once per poll. Polls that upload large snapshots can take
+much longer than two minutes; see the freshness rules above.
 The CLI worker agreed to this protocol; integrated verification remains the
 parent's responsibility.
 
 ## Coverage and safety limits
 
 Default CLI discovery covers its supported native Claude/Codex/Grok roots
-and validated schemas. No promise of universal provider/version coverage is
-made. Missing history, unsupported schemas, credential detection, dirty or
-incomplete native state and inaccessible Git repositories must surface as
-omissions/failures through the CLI. A successful zero-upload poll alone does
-not prove any particular session exists or can be continued. The CLI owns
-stable snapshot capture, exact Git binding, payload/file limits, rejection
-of secrets/unsafe config, identity checks and upload auditing.
+and validated schemas. Which provider versions and layouts are accepted is
+the CLI release's decision, not the daemon's: a follow-up Neura change adds
+Claude multi-file sessions (`subagents/`, `tool-results/`, all under the
+already readable `~/.claude/projects`) and moves exact provider version pins
+to minimum floors, and needs no daemon change. No promise of
+universal provider/version coverage is made. Missing history, unsupported
+schemas, dirty or incomplete native state and inaccessible Git repositories
+must surface as omissions/failures through the CLI. A successful zero-upload
+poll alone does not prove any particular session exists or can be
+continued. The CLI owns stable snapshot capture, exact Git binding,
+payload/file limits, rejection of unsafe config (hooks, MCP servers,
+execution policy, environment), identity checks and upload auditing.
+
+**No content secret scanning.** Per the founder decision recorded in
+neura #444, native session content is no longer scanned for
+secrets: nothing is dropped or redacted for looking like a credential.
+Protection is client-side encryption before upload, encryption at rest,
+verified-employee authorization and audited pulls. Credential and auth
+**files** are still excluded **by path**: the CLI only reads its provider
+path allowlist (auth/credential stores are never on it), and the systemd
+unit's `InaccessiblePaths=` hides `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`,
+`~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`,
+`~/.password-store`, `~/.netrc`, `~/.git-credentials` and `~/.pgpass` from
+both the daemon and the CLI. Symlink, hard-link and unsafe-path checks are
+unchanged.
 
 The Linux service keeps the upstream whole-HOME read-only bind for physical
 Git-context resolution, plus explicit default native and managed CLI inputs.
 All upstream `InaccessiblePaths=` credential exclusions remain in force;
-only daemon state/cache are writable under HOME. Git metadata outside HOME
+only daemon state/cache are writable under HOME. The CLI's staging spool is
+inside the existing state bind, so the version-two transport added no
+writable path, no network permission and no credential exposure. Git metadata outside HOME
 requires an approved read-only `BindReadOnlyPaths=` drop-in. Never unhide
 credential stores or disable the sandbox to make a Git binding succeed. Native
 snapshot shipping never uploads repository/worktree content; repositories
