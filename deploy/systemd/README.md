@@ -74,11 +74,12 @@ The unit applies a deliberately conservative set of restrictions:
 |---|---|
 | `Restart=on-failure` + `RestartSec=10s` | Recovers from transient failures without thrashing. |
 | `StartLimitBurst=5` + `StartLimitIntervalSec=120` (in **`[Unit]`**) | Stops a crash loop from spinning forever; systemd backs off after 5 failures in 2 min. These are unit-scoped directives — under `[Service]`, systemd 255 logs `Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring` and the limit never applies. |
-| `MemoryHigh=512M` / `MemoryMax=768M` | Must sit **above** the daemon's own backlog ceiling (`max_buffered_bytes`, 64 MiB by default ≈ 250 MiB projected peak RSS). If the app-level cap were higher, the kernel would throttle the process before the daemon could shed — see "Memory ceilings" below. |
+| `MemoryHigh=1152M` / `MemoryMax=1536M` | The cgroup holds the daemon **and** its Neura CLI child. 512 MiB is the daemon's share (above its backlog ceiling, `max_buffered_bytes`, 64 MiB by default, about 250 MiB projected peak RSS); 640 MiB is the CLI's (version-two capture of a 64 MiB artifact peaks at 300-530 MiB). See "Memory ceilings" below. |
+| `OOMPolicy=continue` | An OOM kill of the CLI child (made the preferred victim via `oom_score_adj`) leaves the daemon running; `sessions-health.json` shows `watch_killed` and the child is relaunched. The default (`stop`) would stop the whole unit. |
 | `LimitNOFILE=8192` | Plenty for tailing dozens of transcript files concurrently. |
 | `ProtectSystem=strict` + `ProtectHome=tmpfs` + `Bind(ReadOnly)?Paths=...` | See "Sandboxing model" below. |
 | `NoNewPrivileges=true` | Cannot gain privileges via setuid binaries. |
-| `PrivateTmp=true` | Private `/tmp` namespace. |
+| `PrivateTmp=true` | Private `/tmp` namespace. The Neura CLI does **not** stage there (it is often tmpfs, charged to the memory cgroup); it stages in `~/.local/state/code-telemetry/native-spool`. |
 | `EnvironmentFile=-...` (leading `-`) | Legacy enrolled env file is optional; daemon still requires a personal API key from its enrolled configuration/service environment. |
 | `KillMode=mixed`, `TimeoutStopSec=25s` | Main process stops the sync child gracefully; systemd kills leftover cgroup processes on timeout. |
 
@@ -89,7 +90,7 @@ Two ceilings govern the daemon's memory, and they have to be read together:
 | Ceiling | Where | Effect |
 |---|---|---|
 | `max_buffered_bytes` / `max_buffered_events` | `~/.config/code-telemetry/config.json` | The daemon's own backpressure threshold. When the flush buffer would exceed it, the incoming push is shed and the watcher re-parses that byte range on its next tick. No data loss — just delayed delivery. |
-| `MemoryHigh=` / `MemoryMax=` | this unit | The cgroup ceiling. Past `MemoryHigh` the kernel throttles the process; past `MemoryMax` it is OOM-killed. |
+| `MemoryHigh=` / `MemoryMax=` | this unit | The cgroup ceiling, shared by the daemon and the Neura CLI child. Past `MemoryHigh` the kernel throttles every process in the unit; past `MemoryMax` one is OOM-killed (the CLI child first). |
 
 **The app-level cap must sit comfortably below `MemoryHigh`.** If it doesn't,
 the kernel starts throttling before the daemon ever sheds: the drain goroutine
@@ -97,11 +98,21 @@ stalls, the buffer never empties, and the process parks in `futex_wait` with
 `flush_failures: 0` and `status: "ok"` in `health.json`. That is the
 2026-09-24 devbox-1 failure — silent for 19 days.
 
-The shipped defaults (64 MiB cap, 512M/768M unit) leave roughly 2x headroom
-over the projected peak RSS. The arithmetic is documented on
+The daemon's share of the shipped ceiling is `GOMEMLIMIT=400MiB` plus
+112 MiB of non-heap RSS (the former 512M ceiling), roughly 2x headroom over
+its projected peak RSS. The arithmetic is documented on
 `config.DefaultMaxBufferedBytes`, and
 `internal/config.TestBufferCapFitsUnderUnitMemoryHigh` parses this unit file
 and fails the build if the two ever drift apart again.
+
+The Neura CLI child adds its own budget. With the version-two transport
+(neura #444: 64 MiB per artifact, 512 MiB per snapshot) its bytes
+are staged on disk, but capture still JSON-parses one whole artifact: on
+synthetic 62 MiB sessions it peaked at 300-530 MiB RSS. The unit budgets
+640 MiB for it, so `MemoryHigh=1152M`;
+`internal/config.TestNativeCLIFitsUnderUnitMemoryHigh` enforces
+`GOMEMLIMIT + 112 MiB + 640 MiB <= MemoryHigh`. Re-measure if the CLI's
+per-artifact cap changes.
 
 If you raise `max_buffered_bytes`, raise `MemoryHigh=` / `MemoryMax=` in the
 same change (a drop-in at
@@ -109,8 +120,8 @@ same change (a drop-in at
 
 ```ini
 [Service]
-MemoryHigh=1536M
-MemoryMax=2048M
+MemoryHigh=2048M
+MemoryMax=2560M
 ```
 
 ## Is it stalled?
@@ -163,12 +174,25 @@ ReadWritePaths=%t
 - `%h` — whole-HOME read-only view for physical Git-context and native bindings.
   All unit `InaccessiblePaths=` credential exclusions still apply. The `-`
   prefix makes absent provider paths optional. Git metadata outside HOME
-  needs an approved **read-only** drop-in; inaccessible Git bindings are
-  omissions, never fabricated commits. Never remove credential exclusions.
+  needs an approved **read-only** drop-in. Without one, a repository the
+  sandbox hides looks like a missing directory to the CLI, so the session
+  uploads labeled `NO REPOSITORY STATE` (no Git binding, never a fabricated
+  commit) rather than with its exact commit. Never remove credential exclusions.
 - `%h/.config/code-telemetry` — `config.json` + optional `env` file (read).
-- `%h/.local/state/code-telemetry` — the daemon's SQLite state DB (write).
+- `%h/.local/state/code-telemetry`: the daemon's SQLite state DB and health
+  files, plus `native-spool/`, the Neura CLI's private (0700) staging area for
+  at most one native snapshot (up to 512 MiB) in flight (write). The daemon
+  empties it before each launch and after each exit and keeps 1 GiB free on
+  that filesystem.
 - `%h/.cache/code-telemetry` — Codex SQLite snapshots + scratch (write).
 - `%t` (`$XDG_RUNTIME_DIR`) — writable in case the daemon ever needs a socket.
+
+The version-two native transport needed **no** sandbox relaxation: the spool
+is inside the existing state bind, and the unit has no address-family or IP
+restrictions, so the CLI already reaches the Neura API and the presigned
+object-storage host (Cloudflare R2) over HTTPS. The CLI ignores proxy
+environment for both. If a site drop-in adds `IPAddressDeny=` or
+`RestrictAddressFamilies=`, it must still allow outbound 443 to both hosts.
 
 The read-write bind paths **must exist before the unit starts**, or the bind
 mount fails and the unit refuses to start. `scripts/install.sh` creates both

@@ -74,6 +74,10 @@ else
   log "    kept $CFG_DIR"
 fi
 
+# Native bytes the CLI was staging when the service stopped are transient
+# copies, never state worth keeping: remove them even when state is kept.
+rm -rf "$STATE_DIR/native-spool"
+
 if [[ $PURGE -eq 1 ]] || prompt_yes_no "Remove state dir $STATE_DIR?" "n"; then
   rm -rf "$STATE_DIR"
   log "    removed $STATE_DIR"

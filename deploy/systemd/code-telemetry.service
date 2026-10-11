@@ -26,7 +26,10 @@ RestartSec=10s
 
 # Resource ceilings.
 #
-# These MUST sit above the daemon's own backlog ceiling
+# The cgroup holds TWO budgets: the Go daemon and its supervised Neura CLI
+# child (`neura sessions sync --watch`), which share these limits.
+#
+# Daemon: these MUST sit above the daemon's own backlog ceiling
 # (config.DefaultMaxBufferedBytes, 64 MiB accounted ≈ 250 MiB projected peak
 # RSS once the accounting undercount, Go's GOGC=100 heap headroom and base RSS
 # are folded in). When the app-level cap sits ABOVE MemoryHigh= the kernel
@@ -34,16 +37,35 @@ RestartSec=10s
 # goroutine stalls, the queue never empties, and the daemon goes silent with
 # flush_failures=0 and status="ok". That is exactly what happened on
 # devbox-1 (2026-09-24): silent for 19 days under the old 200M ceiling.
+# The daemon's share is GOMEMLIMIT (400 MiB) plus 112 MiB of non-heap RSS,
+# i.e. the previous 512M ceiling.
 #
-# 512M/768M leaves >2x headroom over the projected peak, so the daemon always
-# reaches its own shed-and-re-parse path (graceful, no data loss) instead of a
-# cgroup throttle (silent wedge). internal/config's
-# TestBufferCapFitsUnderUnitMemoryHigh parses this file and fails if the two
-# numbers ever drift apart again.
-MemoryHigh=512M
-MemoryMax=768M
+# CLI child: the version-two native-session transport (neura #444)
+# raised the CLI caps to 64 MiB per artifact and 512 MiB per snapshot. Bytes
+# are staged on disk and streamed to object storage, but capture still reads
+# and JSON-parses one whole artifact. Measured with the #444 CLI on synthetic
+# 62 MiB Claude/Codex sessions (2026-10-10): 300-530 MiB peak RSS. The CLI
+# budget is 640 MiB. Under the old 512M/768M ceilings one near-cap session
+# would push the shared cgroup over MemoryHigh and throttle the daemon too
+# (the silent wedge above), or over MemoryMax, where the default
+# OOMPolicy=stop would stop the whole unit and crash-loop it into
+# StartLimitBurst.
+#
+# 1152M = 512M daemon + 640M CLI. MemoryMax keeps a throttle band above it.
+# internal/config's TestBufferCapFitsUnderUnitMemoryHigh and
+# TestNativeCLIFitsUnderUnitMemoryHigh parse this file and fail if the
+# numbers drift apart again.
+MemoryHigh=1152M
+MemoryMax=1536M
 
-# Go soft memory limit, strictly below MemoryHigh=.
+# A kernel OOM kill of the CLI child must not stop the daemon (and with it
+# telemetry shipping). The daemon raises the child's oom_score_adj so the
+# child is the preferred victim, reports `watch_killed` in
+# sessions-health.json and relaunches it with backoff. If the daemon itself
+# is killed the main process exits and Restart=on-failure applies as before.
+OOMPolicy=continue
+
+# Go soft memory limit, strictly below the daemon's 512 MiB share.
 #
 # Without it the Go GC only paces on GOGC=100 (the heap may grow to 2x the
 # live set) and never looks at the cgroup. On 2026-09-24 a host with 12.6k
@@ -57,8 +79,8 @@ MemoryMax=768M
 # 400 MiB, so transient garbage is reclaimed before the cgroup throttles.
 # 400 MiB sits above the projected steady-state peak (~256 MiB, see
 # DefaultMaxBufferedBytes) so normal operation never GC-thrashes. It also
-# leaves 112 MiB under MemoryHigh for what GOMEMLIMIT does not count: the
-# binary's text, cgroup-charged page cache from reading transcripts, and
+# leaves 112 MiB of the daemon's share for what GOMEMLIMIT does not count:
+# the binary's text, cgroup-charged page cache from reading transcripts, and
 # freed heap pages the runtime has not yet returned to the OS. If the live
 # heap ever truly exceeds the limit, Go's GC CPU limiter caps GC at about
 # 50% CPU instead of spiralling. internal/config's
@@ -117,6 +139,12 @@ BindReadOnlyPaths=%h/.local/bin %h/.local/share/code-telemetry
 # Read-write outputs: durable state DB + cache. These dirs MUST exist before
 # the unit starts (scripts/install.sh creates them); otherwise the bind mount
 # fails and the unit refuses to start.
+#
+# The native CLI's staging spool lives INSIDE the state bind
+# (~/.local/state/code-telemetry/native-spool, 0700, created and emptied by
+# the daemon, passed to the child as TMPDIR), so the version-two transport
+# needs no new writable path. It is deliberately not PrivateTmp's /tmp: that
+# is often tmpfs, whose pages count against MemoryHigh= above.
 BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
 
 # The read-only %h view above exists so git can see clones. It must not also
@@ -126,6 +154,12 @@ BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
 InaccessiblePaths=-%h/.ssh -%h/.aws -%h/.gnupg -%h/.azure -%h/.kube -%h/.docker
 InaccessiblePaths=-%h/.config/gh -%h/.config/gcloud -%h/.password-store
 InaccessiblePaths=-%h/.netrc -%h/.git-credentials -%h/.pgpass
+
+# Network: the unit sets no IPAddressDeny=/RestrictAddressFamilies=, so the
+# CLI child can reach the Neura API and the presigned object-storage host
+# (Cloudflare R2) over HTTPS with no relaxation. The CLI ignores proxy
+# environment for both. A drop-in that adds address or host restrictions
+# must allow outbound 443 to that host, or every upload fails.
 
 # ProtectSystem=strict makes /usr, /boot, /etc read-only; keep the runtime dir
 # (%t = $XDG_RUNTIME_DIR) writable in case the daemon ever needs a socket there.
