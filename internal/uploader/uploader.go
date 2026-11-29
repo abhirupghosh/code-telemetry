@@ -30,6 +30,7 @@ import (
 	"io"
 	mathrand "math/rand/v2"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -122,11 +123,12 @@ type GitContextResponse struct {
 	Rejected  int `json:"rejected"`
 }
 
-// StatusError is returned by postJSON for a completed round-trip with a
-// non-2xx status (after retries, for 429/5xx). Its message is unchanged
-// from the untyped error it replaced; the type lets callers branch on the
-// status code.
+// StatusError is returned by postJSON/getJSON for a completed round-trip with a
+// non-2xx status (after retries, for postJSON 429/5xx). Its message is unchanged
+// from the untyped error it replaced for POST requests; the type lets callers
+// branch on the status code.
 type StatusError struct {
+	Method string
 	Path   string
 	Status string
 	Code   int
@@ -134,7 +136,11 @@ type StatusError struct {
 }
 
 func (e *StatusError) Error() string {
-	return fmt.Sprintf("POST %s: %s: %s", e.Path, e.Status, e.Body)
+	method := e.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	return fmt.Sprintf("%s %s: %s: %s", method, e.Path, e.Status, e.Body)
 }
 
 // Stats is a lock-free snapshot of upload health for the daemon health file.
@@ -458,6 +464,69 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, dst any) e
 	return nil
 }
 
+// getJSON performs a single authenticated GET request (no retry loop) and
+// decodes the JSON response into dst.
+func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
+	return c.getJSONWithClient(ctx, c.hc, path, dst)
+}
+
+func (c *Client) getJSONWithClient(ctx context.Context, hc *http.Client, path string, dst any) error {
+	reqURL := c.baseURL + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("User-Agent", userAgent())
+	req.Header.Set("X-Telemetry-Client-Version", version.Version)
+
+	resp, err := hc.Do(req)
+	c.requests.Add(1)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.failures.Add(1)
+			c.lastErr.Store(err.Error())
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	c.lastStatus.Store(int64(resp.StatusCode))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.status429.Add(1)
+	}
+	if resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		se := &StatusError{
+			Method: http.MethodGet,
+			Path:   path,
+			Status: resp.Status,
+			Code:   resp.StatusCode,
+			Body:   string(bytes.TrimSpace(snippet)),
+		}
+		c.failures.Add(1)
+		c.lastErr.Store(se.Error())
+		return se
+	}
+	c.lastOKUnix.Store(time.Now().Unix())
+	c.lastErr.Store("")
+	if dst == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read %s response: %w", path, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decode %s response: %w", path, err)
+	}
+	return nil
+}
+
 // RegisterDevice upserts the (user, hostname) binding on Neura and returns
 // the canonical device_id. Safe to call repeatedly — the server UPSERTs
 // and bumps last_seen_at on each call, so this doubles as a heartbeat.
@@ -597,6 +666,19 @@ type MeshHostReport = mesh.HostReport
 // MeshHostReportResponse mirrors the 200 OK body of POST /api/agent-mesh/hosts/report.
 type MeshHostReportResponse = mesh.HostReportResponse
 
+// MeshInboxResponse mirrors the 200 OK body of GET /api/agent-mesh/hosts/{host_id}/inbox.
+type MeshInboxResponse = mesh.InboxResponse
+
+// MeshAck is one item in POST /api/agent-mesh/deliveries/ack.
+type MeshAck = mesh.AckItem
+
+const meshInboxHTTPTimeout = 35 * time.Second
+
+var (
+	_ mesh.Uploader    = (*Client)(nil)
+	_ mesh.InboxClient = (*Client)(nil)
+)
+
 // ReportMeshHost posts a full live-session snapshot to
 // POST /api/agent-mesh/hosts/report. HTTP 404 (feature flag off or older
 // backend) maps to mesh.EndpointNotFoundError.
@@ -618,4 +700,47 @@ func (c *Client) ReportMeshHost(ctx context.Context, req MeshHostReport) (MeshHo
 		return MeshHostReportResponse{}, err
 	}
 	return out, nil
+}
+
+// PollMeshInbox long-polls GET /api/agent-mesh/hosts/{host_id}/inbox?wait=N
+// with a 35-second per-call HTTP timeout and no retry loop (backoff is owned
+// by the inbox loop). HTTP 404 maps to mesh.EndpointNotFoundError.
+func (c *Client) PollMeshInbox(ctx context.Context, hostID string, waitSeconds int) (MeshInboxResponse, error) {
+	if hostID == "" {
+		return MeshInboxResponse{}, errors.New("host_id is required for mesh inbox poll")
+	}
+	if waitSeconds < 0 {
+		waitSeconds = 0
+	}
+	path := fmt.Sprintf("/api/agent-mesh/hosts/%s/inbox?wait=%d", url.PathEscape(hostID), waitSeconds)
+	hc := *c.hc
+	hc.Timeout = meshInboxHTTPTimeout
+	var out MeshInboxResponse
+	if err := c.getJSONWithClient(ctx, &hc, path, &out); err != nil {
+		var se *StatusError
+		if errors.As(err, &se) && se.Code == http.StatusNotFound {
+			return MeshInboxResponse{}, mesh.EndpointNotFoundError{URL: c.baseURL + path}
+		}
+		return MeshInboxResponse{}, err
+	}
+	return out, nil
+}
+
+// AckMeshDeliveries posts a batch of delivery acknowledgements to
+// POST /api/agent-mesh/deliveries/ack. Empty ack slices are a no-op.
+// HTTP 404 maps to mesh.EndpointNotFoundError.
+func (c *Client) AckMeshDeliveries(ctx context.Context, acks []MeshAck) error {
+	if len(acks) == 0 {
+		return nil
+	}
+	const path = "/api/agent-mesh/deliveries/ack"
+	var out mesh.AckResponse
+	if err := c.postJSON(ctx, path, mesh.AckRequest{Acks: acks}, &out); err != nil {
+		var se *StatusError
+		if errors.As(err, &se) && se.Code == http.StatusNotFound {
+			return mesh.EndpointNotFoundError{URL: c.baseURL + path}
+		}
+		return err
+	}
+	return nil
 }

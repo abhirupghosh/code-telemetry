@@ -54,6 +54,7 @@ type Config struct {
 	StateDir           string
 	ClaudeSessionsDir  string
 	Uploader           Uploader
+	InboxClient        InboxClient // optional; defaults to Uploader if it implements InboxClient
 	Logger             *slog.Logger
 
 	// Test seams; nil uses production defaults.
@@ -64,16 +65,19 @@ type Config struct {
 // Reporter periodically collects live local agent sessions and posts a full
 // snapshot to Neura.
 type Reporter struct {
-	cfg      Config
-	log      *slog.Logger
-	allowSet map[string]bool
-	git      *gitCache
-	alive    func(int) bool
+	cfg         Config
+	log         *slog.Logger
+	allowSet    map[string]bool
+	git         *gitCache
+	alive       func(int) bool
+	nowFn       func() time.Time
+	inboxClient InboxClient
 
 	mu           sync.RWMutex
 	hostID       string
 	sessionIDs   map[sessionKey]string
 	liveSessions map[sessionKey]bool
+	lastLive     map[sessionKey]time.Time
 }
 
 // New validates cfg, applies defaults, and constructs a Reporter.
@@ -116,6 +120,16 @@ func New(cfg Config) (*Reporter, error) {
 	if alive == nil {
 		alive = pidAlive
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	inboxClient := cfg.InboxClient
+	if inboxClient == nil {
+		if ic, ok := cfg.Uploader.(InboxClient); ok {
+			inboxClient = ic
+		}
+	}
 	allow := make(map[string]bool, len(cfg.RepoOwnerAllowlist))
 	for _, owner := range cfg.RepoOwnerAllowlist {
 		if o := strings.ToLower(strings.TrimSpace(owner)); o != "" {
@@ -126,10 +140,13 @@ func New(cfg Config) (*Reporter, error) {
 		cfg:          cfg,
 		log:          log,
 		allowSet:     allow,
-		git:          newGitCache(cfg.Now),
+		git:          newGitCache(nowFn),
 		alive:        alive,
+		nowFn:        nowFn,
+		inboxClient:  inboxClient,
 		sessionIDs:   make(map[sessionKey]string),
 		liveSessions: make(map[sessionKey]bool),
+		lastLive:     make(map[sessionKey]time.Time),
 	}, nil
 }
 
@@ -157,10 +174,23 @@ func (r *Reporter) IsLiveSession(tool, sid string) bool {
 	return r.liveSessions[sessionKey{tool: tool, sid: sid}]
 }
 
+func (r *Reporter) lastLiveAt(tool, sid string) (time.Time, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.lastLive[sessionKey{tool: tool, sid: sid}]
+	return t, ok
+}
+
 // Start posts a snapshot immediately, then every ReportInterval until ctx is
 // cancelled. On HTTP 404 (EndpointNotFoundError) it backs off for
-// NotFoundBackoff (default 10m) without logging at error level.
+// NotFoundBackoff (default 10m) without logging at error level. Once host_id is
+// first known and an InboxClient is available, it also launches the inbox loop
+// and waits for it to exit before returning.
 func (r *Reporter) Start(ctx context.Context) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	inboxStarted := false
+
 	for {
 		wait := r.cfg.ReportInterval
 		if err := r.ReportOnce(ctx); err != nil {
@@ -174,6 +204,28 @@ func (r *Reporter) Start(ctx context.Context) error {
 					"url", nf.URL, "retry_in", wait.String())
 			} else {
 				r.log.Warn("mesh: host report failed", "err", err)
+			}
+		}
+		if !inboxStarted && r.inboxClient != nil && r.HostID() != "" {
+			inbox, err := NewInbox(InboxConfig{
+				Reporter:        r,
+				Client:          r.inboxClient,
+				StateDir:        r.cfg.StateDir,
+				NotFoundBackoff: r.cfg.NotFoundBackoff,
+				Logger:          r.log,
+				Now:             r.nowFn,
+			})
+			if err != nil {
+				r.log.Warn("mesh: failed to initialize inbox", "err", err)
+			} else {
+				inboxStarted = true
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := inbox.Start(ctx); err != nil && ctx.Err() == nil {
+						r.log.Warn("mesh: inbox exited", "err", err)
+					}
+				}()
 			}
 		}
 		timer := time.NewTimer(wait)
@@ -223,12 +275,24 @@ func (r *Reporter) ReportOnce(ctx context.Context) error {
 		nextLive[sessionKey{tool: s.Tool, sid: s.ExternalSessionID}] = true
 	}
 
+	now := r.nowFn()
 	r.mu.Lock()
 	if resp.HostID != "" {
 		r.hostID = resp.HostID
 	}
 	r.sessionIDs = nextIDs
 	r.liveSessions = nextLive
+	for k := range nextLive {
+		r.lastLive[k] = now
+	}
+	if len(r.lastLive) > 512 {
+		cutoff := now.Add(-48 * time.Hour)
+		for k, ts := range r.lastLive {
+			if !nextLive[k] && ts.Before(cutoff) {
+				delete(r.lastLive, k)
+			}
+		}
+	}
 	r.mu.Unlock()
 	return nil
 }

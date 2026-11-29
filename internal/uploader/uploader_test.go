@@ -723,3 +723,127 @@ func TestReportMeshHost_SuccessAnd404(t *testing.T) {
 		t.Fatalf("404 must return mesh.EndpointNotFoundError, got %T %v", err, err)
 	}
 }
+
+func TestPollMeshInbox_Success404AndNoRetryOn5xx(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		method   string
+		path     string
+		rawQuery string
+		headers  http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		method = r.Method
+		path = r.URL.Path
+		rawQuery = r.URL.RawQuery
+		headers = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"deliveries":[{"delivery_id":"d-1","route":"hook","session":{"tool":"claude","external_session_id":"s-1"},"envelope":{"delivery_id":"d-1","sent_at":"2026-11-29T16:00:00Z"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	origTimeout := 5 * time.Second
+	c := New(srv.URL, "sk-mesh", origTimeout)
+	resp, err := c.PollMeshInbox(context.Background(), "host-1", 25)
+	if err != nil {
+		t.Fatalf("PollMeshInbox: %v", err)
+	}
+	if c.hc.Timeout != origTimeout {
+		t.Errorf("c.hc.Timeout was mutated to %v, want %v", c.hc.Timeout, origTimeout)
+	}
+	if len(resp.Deliveries) != 1 || resp.Deliveries[0].DeliveryID != "d-1" || resp.Deliveries[0].Session.Tool != "claude" {
+		t.Fatalf("unexpected deliveries: %+v", resp.Deliveries)
+	}
+
+	mu.Lock()
+	if method != http.MethodGet || path != "/api/agent-mesh/hosts/host-1/inbox" || rawQuery != "wait=25" {
+		t.Errorf("request = %s %s?%s", method, path, rawQuery)
+	}
+	if headers.Get("Authorization") != "Bearer sk-mesh" || headers.Get("Accept") != "application/json" {
+		t.Errorf("headers = %+v", headers)
+	}
+	mu.Unlock()
+
+	// 404 -> mesh.EndpointNotFoundError.
+	srv404, _ := newRecordingServer(t, http.StatusNotFound, `{"detail":"not found"}`)
+	c404 := New(srv404.URL, "sk-mesh", 5*time.Second)
+	_, err = c404.PollMeshInbox(context.Background(), "host-1", 25)
+	var nf mesh.EndpointNotFoundError
+	if !errors.As(err, &nf) {
+		t.Fatalf("404 must return mesh.EndpointNotFoundError, got %T %v", err, err)
+	}
+
+	// 500 -> single attempt (no doWithRetry loop).
+	var calls atomic.Int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"detail":"boom"}`)
+	}))
+	t.Cleanup(srv500.Close)
+	c500 := New(srv500.URL, "sk-mesh", 5*time.Second)
+	fastRetry(c500)
+	_, err = c500.PollMeshInbox(context.Background(), "host-1", 25)
+	if err == nil {
+		t.Fatal("expected error on 500")
+	}
+	if calls.Load() != 1 {
+		t.Errorf("PollMeshInbox must not run doWithRetry loop; got %d attempts, want 1", calls.Load())
+	}
+	if !strings.HasPrefix(err.Error(), "GET ") {
+		t.Errorf("GET StatusError should include GET method, got %q", err.Error())
+	}
+}
+
+func TestAckMeshDeliveries_SuccessEmptyAnd404(t *testing.T) {
+	t.Parallel()
+
+	srv, rec := newRecordingServer(t, http.StatusOK, `{"accepted":2}`)
+	c := New(srv.URL, "sk-mesh", 5*time.Second)
+
+	// Empty slice is a no-op.
+	if err := c.AckMeshDeliveries(context.Background(), nil); err != nil {
+		t.Fatalf("empty acks returned error: %v", err)
+	}
+	if rec.Len() != 0 {
+		t.Fatalf("expected 0 HTTP requests for empty acks, got %d", rec.Len())
+	}
+
+	detail := "session_not_found"
+	err := c.AckMeshDeliveries(context.Background(), []MeshAck{
+		{DeliveryID: "d-1", Status: "delivered", Via: "hook", Detail: nil},
+		{DeliveryID: "d-2", Status: "failed", Via: "hook", Detail: &detail},
+	})
+	if err != nil {
+		t.Fatalf("AckMeshDeliveries: %v", err)
+	}
+	if rec.Len() != 1 {
+		t.Fatalf("expected 1 request, got %d", rec.Len())
+	}
+	got := rec.Get(0)
+	if got.method != http.MethodPost || got.path != "/api/agent-mesh/deliveries/ack" {
+		t.Fatalf("got %s %s", got.method, got.path)
+	}
+	if got.headers.Get("Authorization") != "Bearer sk-mesh" {
+		t.Errorf("auth = %q", got.headers.Get("Authorization"))
+	}
+	const want = `{"acks":[{"delivery_id":"d-1","status":"delivered","via":"hook","detail":null},{"delivery_id":"d-2","status":"failed","via":"hook","detail":"session_not_found"}]}`
+	if string(got.body) != want {
+		t.Errorf("ack payload mismatch\n got: %s\nwant: %s", got.body, want)
+	}
+
+	// 404 -> mesh.EndpointNotFoundError.
+	srv404, _ := newRecordingServer(t, http.StatusNotFound, `{"detail":"not found"}`)
+	c404 := New(srv404.URL, "sk-mesh", 5*time.Second)
+	err = c404.AckMeshDeliveries(context.Background(), []MeshAck{
+		{DeliveryID: "d-1", Status: "delivered", Via: "hook"},
+	})
+	var nf mesh.EndpointNotFoundError
+	if !errors.As(err, &nf) {
+		t.Fatalf("404 must return mesh.EndpointNotFoundError, got %T %v", err, err)
+	}
+}

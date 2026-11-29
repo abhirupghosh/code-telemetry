@@ -61,8 +61,54 @@ type Uploader interface {
 	ReportMeshHost(ctx context.Context, req HostReport) (HostReportResponse, error)
 }
 
-// EndpointNotFoundError signals HTTP 404 from /api/agent-mesh/hosts/report
-// (feature flag off or older backend). The reporter backs off quietly.
+// InboxSession identifies the target session of a mesh inbox delivery
+// (Agent Mesh contract v1 §3.6).
+type InboxSession struct {
+	Tool              string `json:"tool"`
+	ExternalSessionID string `json:"external_session_id"`
+}
+
+// InboxDelivery is one item in GET /api/agent-mesh/hosts/{host_id}/inbox.
+type InboxDelivery struct {
+	DeliveryID string          `json:"delivery_id"`
+	Route      string          `json:"route"`
+	Session    InboxSession    `json:"session"`
+	Envelope   json.RawMessage `json:"envelope"`
+}
+
+// InboxResponse mirrors the 200 OK body of GET /api/agent-mesh/hosts/{host_id}/inbox.
+type InboxResponse struct {
+	Deliveries []InboxDelivery `json:"deliveries"`
+}
+
+// AckItem is one item in POST /api/agent-mesh/deliveries/ack
+// (Agent Mesh contract v1 §3.7).
+type AckItem struct {
+	DeliveryID string  `json:"delivery_id"`
+	Status     string  `json:"status"`
+	Via        string  `json:"via"`
+	Detail     *string `json:"detail"`
+}
+
+// AckRequest is the request body for POST /api/agent-mesh/deliveries/ack.
+type AckRequest struct {
+	Acks []AckItem `json:"acks"`
+}
+
+// AckResponse mirrors the 200 OK body of POST /api/agent-mesh/deliveries/ack.
+type AckResponse struct {
+	Accepted int `json:"accepted"`
+}
+
+// InboxClient long-polls Neura for pending inbox deliveries and posts delivery
+// acknowledgements. *uploader.Client satisfies this interface directly.
+type InboxClient interface {
+	PollMeshInbox(ctx context.Context, hostID string, waitSeconds int) (InboxResponse, error)
+	AckMeshDeliveries(ctx context.Context, acks []AckItem) error
+}
+
+// EndpointNotFoundError signals HTTP 404 from a mesh endpoint
+// (feature flag off or older backend). Callers back off quietly.
 type EndpointNotFoundError struct{ URL string }
 
 func (e EndpointNotFoundError) Error() string {
