@@ -146,3 +146,19 @@ func TestRenderMessages_TruncatesAt6000Runes(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderMessagesForTargetIncludesFromFlag(t *testing.T) {
+	got := mesh.RenderMessagesForTarget([]mesh.Envelope{
+		{
+			MessageID: "msg-123",
+			Kind:      "note",
+			Trust:     "owner",
+			From:      mesh.EnvelopeFrom{Type: "human", DisplayName: "Abhirup"},
+			Body:      "test message",
+		},
+	}, "antigravity", "mcp:df7e00f1-2332-4c58-a3c5-b33b1c355277")
+	want := `Reply: neura mesh reply msg-123 --from antigravity/mcp:df7e00f1-2332-4c58-a3c5-b33b1c355277 "<answer>"`
+	if !strings.Contains(got, want) {
+		t.Fatalf("expected %q in rendered output:\n%s", want, got)
+	}
+}

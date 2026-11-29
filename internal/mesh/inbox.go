@@ -352,7 +352,7 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 			}
 
 			wctx, cancel := context.WithTimeout(ctx, i.wakeTimeout)
-			err := adapter.Wake(wctx, target, RenderMessages([]Envelope{env}))
+			err := adapter.Wake(wctx, target, RenderMessagesForTarget([]Envelope{env}, target.Tool, target.ExternalSessionID))
 			cancel()
 			if err != nil {
 				detail := truncateRunes(err.Error(), 255)

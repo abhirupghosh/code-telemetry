@@ -37,12 +37,24 @@ type Envelope struct {
 // specified by Agent Mesh wire contract v1 §7, capping total output at 6000
 // runes.
 func RenderMessages(envs []Envelope) string {
+	return RenderMessagesForTarget(envs, "", "")
+}
+
+// RenderMessagesForTarget formats envelopes like RenderMessages and, when
+// targetTool and targetSID are non-empty, includes `--from <tool>/<sid>` in the
+// Reply command hint so agents without provider session env vars (such as T3
+// Code Antigravity/Codex threads) attribute replies back to their own session.
+func RenderMessagesForTarget(envs []Envelope, targetTool, targetSID string) string {
 	if len(envs) == 0 {
 		return ""
 	}
 	noun := "messages"
 	if len(envs) == 1 {
 		noun = "message"
+	}
+	fromFlag := ""
+	if t, s := strings.TrimSpace(targetTool), strings.TrimSpace(targetSID); t != "" && s != "" {
+		fromFlag = fmt.Sprintf(" --from %s/%s", t, s)
 	}
 
 	var b strings.Builder
@@ -70,7 +82,7 @@ func RenderMessages(envs []Envelope) string {
 		fmt.Fprintf(&block, "\n\n--- %d of %d | %s | %s | %s ---\n%s", idx+1, len(envs), trust, kind, sender, env.Body)
 		msgID := strings.TrimSpace(env.MessageID)
 		if msgID != "" {
-			fmt.Fprintf(&block, "\nReply: neura mesh reply %s \"<answer>\"", msgID)
+			fmt.Fprintf(&block, "\nReply: neura mesh reply %s%s \"<answer>\"", msgID, fromFlag)
 		}
 
 		blockStr := block.String()

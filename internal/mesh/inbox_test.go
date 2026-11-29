@@ -943,7 +943,7 @@ func TestInbox_WakeDeliverySuccessAndError(t *testing.T) {
 		}
 		if !strings.Contains(ad.calls[0].text, "[Neura agent mesh] 1 new message.") ||
 			!strings.Contains(ad.calls[0].text, "Did the migration run?") ||
-			!strings.Contains(ad.calls[0].text, `Reply: neura mesh reply msg-ok-1 "<answer>"`) {
+			!strings.Contains(ad.calls[0].text, `Reply: neura mesh reply msg-ok-1 --from claude/sess-idle "<answer>"`) {
 			t.Errorf("unexpected rendered wake text:\n%s", ad.calls[0].text)
 		}
 
