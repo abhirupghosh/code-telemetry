@@ -145,7 +145,11 @@ BindReadOnlyPaths=%h/.local/bin %h/.local/share/code-telemetry
 # the daemon, passed to the child as TMPDIR), so the version-two transport
 # needs no new writable path. It is deliberately not PrivateTmp's /tmp: that
 # is often tmpfs, whose pages count against MemoryHigh= above.
-BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry
+# The Agent Mesh inbox/ack loops (internal/mesh) also write inbox envelopes and
+# drain acked/ files under ~/.neura/mesh when mesh.enabled=true. The leading '-'
+# makes the bind optional so hosts with mesh disabled (no ~/.neura/mesh dir yet)
+# still start normally.
+BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry -%h/.neura/mesh
 
 # The read-only %h view above exists so git can see clones. It must not also
 # expose credentials to a process that parses transcript text and runs git:
