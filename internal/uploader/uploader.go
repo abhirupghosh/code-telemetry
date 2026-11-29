@@ -38,6 +38,7 @@ import (
 	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
+	"github.com/abhirupghosh/code-telemetry/internal/mesh"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
 
@@ -588,4 +589,33 @@ func (c *Client) UploadCommits(ctx context.Context, commits []commitlog.Commit) 
 // conductor reader degrade to local-only without code changes.
 func (c *Client) UploadConductorSessionMeta(ctx context.Context, entry conductor.ConductorSessionMeta, idempotencyKey string) error {
 	return conductor.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/conductor-session-meta"}
+}
+
+// MeshHostReport matches POST /api/agent-mesh/hosts/report (Agent Mesh v1).
+type MeshHostReport = mesh.HostReport
+
+// MeshHostReportResponse mirrors the 200 OK body of POST /api/agent-mesh/hosts/report.
+type MeshHostReportResponse = mesh.HostReportResponse
+
+// ReportMeshHost posts a full live-session snapshot to
+// POST /api/agent-mesh/hosts/report. HTTP 404 (feature flag off or older
+// backend) maps to mesh.EndpointNotFoundError.
+func (c *Client) ReportMeshHost(ctx context.Context, req MeshHostReport) (MeshHostReportResponse, error) {
+	if req.Hostname == "" {
+		return MeshHostReportResponse{}, errors.New("hostname is required for mesh host report")
+	}
+	if req.Sessions == nil {
+		req.Sessions = []mesh.Session{}
+	}
+	const path = "/api/agent-mesh/hosts/report"
+	var out MeshHostReportResponse
+	err := c.postJSON(ctx, path, req, &out)
+	if err != nil {
+		var se *StatusError
+		if errors.As(err, &se) && se.Code == http.StatusNotFound {
+			return MeshHostReportResponse{}, mesh.EndpointNotFoundError{URL: c.baseURL + path}
+		}
+		return MeshHostReportResponse{}, err
+	}
+	return out, nil
 }

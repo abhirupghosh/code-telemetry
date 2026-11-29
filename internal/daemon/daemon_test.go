@@ -664,3 +664,40 @@ func TestCatchup_WaitsWhenQueueFull(t *testing.T) {
 	t.Fatalf("catchup did not persist both files: a=%v b=%v shipped=%d pending=%d",
 		okA, okB, len(sink.allEvents()), q.pendingCount())
 }
+
+func TestNew_MeshEnabledWiring(t *testing.T) {
+	baseCfg := func(enabled bool) *config.Config {
+		return &config.Config{
+			NeuraBaseURL:   "http://127.0.0.1:1",
+			APIKey:         "k",
+			Hostname:       "test-host",
+			StatePath:      filepath.Join(t.TempDir(), "state.json"),
+			UploadInterval: time.Second,
+			FlushInterval:  time.Second,
+			HTTPTimeout:    time.Second,
+			Mesh: config.MeshConfig{
+				Enabled:            enabled,
+				ReportSeconds:      10,
+				RepoOwnerAllowlist: []string{"abhirupghosh"},
+				StateDir:           t.TempDir(),
+			},
+		}
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	dOff, err := New(baseCfg(false), log)
+	if err != nil {
+		t.Fatalf("New(mesh=false): %v", err)
+	}
+	if dOff.mesh != nil {
+		t.Fatal("expected d.mesh == nil when cfg.Mesh.Enabled is false")
+	}
+
+	dOn, err := New(baseCfg(true), log)
+	if err != nil {
+		t.Fatalf("New(mesh=true): %v", err)
+	}
+	if dOn.mesh == nil {
+		t.Fatal("expected d.mesh != nil when cfg.Mesh.Enabled is true")
+	}
+}

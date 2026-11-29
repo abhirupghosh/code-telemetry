@@ -79,6 +79,19 @@ type Config struct {
 	// existing configs continue to work; setting Disabled=true skips all
 	// extras (useful for test deploys that shouldn't ship real history).
 	ExtraSources ExtraSourcesConfig `json:"extra_sources"`
+
+	// Mesh controls live agent-session reporting (Agent Mesh v1, internal/mesh).
+	// Off by default until explicitly enabled.
+	Mesh MeshConfig `json:"mesh"`
+}
+
+// MeshConfig controls the Agent Mesh live-session reporter.
+type MeshConfig struct {
+	Enabled            bool     `json:"enabled"`
+	ReportSeconds      int      `json:"report_seconds"`
+	RepoOwnerAllowlist []string `json:"repo_owner_allowlist"`
+	TmuxInject         bool     `json:"tmux_inject"`
+	StateDir           string   `json:"state_dir,omitempty"`
 }
 
 // ExtraSourcesConfig pins the paths of the top-level history / index
@@ -185,6 +198,15 @@ func Load() (*Config, error) {
 	if c.MaxBufferedEvents <= 0 {
 		c.MaxBufferedEvents = DefaultMaxBufferedEvents
 	}
+	if c.Mesh.ReportSeconds <= 0 {
+		c.Mesh.ReportSeconds = 10
+	}
+	if c.Mesh.StateDir == "" {
+		home, _ := os.UserHomeDir()
+		c.Mesh.StateDir = filepath.Join(home, ".neura", "mesh")
+	} else {
+		c.Mesh.StateDir = expandHome(c.Mesh.StateDir)
+	}
 
 	if c.NeuraBaseURL == "" {
 		return nil, errors.New("neura_base_url required (CODE_TELEMETRY_NEURA_URL)")
@@ -249,6 +271,13 @@ func defaults() *Config {
 			ClaudeHistoryPath:     filepath.Join(home, ".claude", "history.jsonl"),
 			CodexHistoryPath:      filepath.Join(home, ".codex", "history.jsonl"),
 			CodexSessionIndexPath: filepath.Join(home, ".codex", "session_index.jsonl"),
+		},
+		Mesh: MeshConfig{
+			Enabled:            false,
+			ReportSeconds:      10,
+			RepoOwnerAllowlist: []string{"abhirupghosh"},
+			TmuxInject:         false,
+			StateDir:           filepath.Join(home, ".neura", "mesh"),
 		},
 	}
 }
@@ -359,4 +388,16 @@ func userStateDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "state")
+}
+
+func expandHome(p string) string {
+	if p == "~" {
+		home, _ := os.UserHomeDir()
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, p[2:])
+	}
+	return p
 }

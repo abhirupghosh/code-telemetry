@@ -19,6 +19,7 @@ import (
 	"github.com/abhirupghosh/code-telemetry/internal/commitlog"
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
+	"github.com/abhirupghosh/code-telemetry/internal/mesh"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
 
@@ -679,5 +680,46 @@ func TestUploadCommits_ErrorMapping(t *testing.T) {
 		if errors.As(err, &nf) != tc.notFound || errors.As(err, &perm) != tc.permanent {
 			t.Fatalf("%d: got %T %v", tc.code, err, err)
 		}
+	}
+}
+
+func TestReportMeshHost_SuccessAnd404(t *testing.T) {
+	t.Parallel()
+	srv, rec := newRecordingServer(t, http.StatusOK,
+		`{"host_id":"host-1","sessions":[{"tool":"claude","external_session_id":"s1","session_id":"uuid-1"}],"poll_after_seconds":10}`)
+	c := New(srv.URL, "sk-mesh", 5*time.Second)
+
+	resp, err := c.ReportMeshHost(context.Background(), MeshHostReport{
+		Contract:      1,
+		Hostname:      "box",
+		OS:            "linux",
+		DaemonVersion: "0.10.0",
+		Capabilities:  []string{"hook-inbox"},
+		Sessions:      nil,
+	})
+	if err != nil {
+		t.Fatalf("ReportMeshHost: %v", err)
+	}
+	if resp.HostID != "host-1" || len(resp.Sessions) != 1 || resp.Sessions[0].SessionID != "uuid-1" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	got := rec.Get(0)
+	if got.path != "/api/agent-mesh/hosts/report" || got.headers.Get("Authorization") != "Bearer sk-mesh" {
+		t.Fatalf("path=%s auth=%q", got.path, got.headers.Get("Authorization"))
+	}
+	if !strings.Contains(string(got.body), `"sessions":[]`) {
+		t.Fatalf("nil Sessions must marshal as [], got: %s", got.body)
+	}
+
+	srv404, _ := newRecordingServer(t, http.StatusNotFound, `{"detail":"not found"}`)
+	c404 := New(srv404.URL, "sk-mesh", 5*time.Second)
+	_, err = c404.ReportMeshHost(context.Background(), MeshHostReport{
+		Contract:     1,
+		Hostname:     "box",
+		Capabilities: []string{"hook-inbox"},
+	})
+	var nf mesh.EndpointNotFoundError
+	if !errors.As(err, &nf) {
+		t.Fatalf("404 must return mesh.EndpointNotFoundError, got %T %v", err, err)
 	}
 }

@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -42,5 +44,53 @@ func TestConfig_DefaultsPopulatesExtraSources(t *testing.T) {
 	}
 	if c.ExtraSources.CodexSessionIndexPath == "" {
 		t.Fatal("defaults() must seed ExtraSources.CodexSessionIndexPath")
+	}
+}
+
+func TestConfig_MeshDefaultsAndLoad(t *testing.T) {
+	c := defaults()
+	if c.Mesh.Enabled {
+		t.Fatal("Mesh.Enabled must default to false")
+	}
+	if c.Mesh.ReportSeconds != 10 {
+		t.Fatalf("Mesh.ReportSeconds = %d, want 10", c.Mesh.ReportSeconds)
+	}
+	if len(c.Mesh.RepoOwnerAllowlist) != 1 || c.Mesh.RepoOwnerAllowlist[0] != "abhirupghosh" {
+		t.Fatalf("Mesh.RepoOwnerAllowlist = %v, want [abhirupghosh]", c.Mesh.RepoOwnerAllowlist)
+	}
+	if c.Mesh.TmuxInject {
+		t.Fatal("Mesh.TmuxInject must default to false")
+	}
+	if filepath.Base(c.Mesh.StateDir) != "mesh" {
+		t.Fatalf("Mesh.StateDir = %q, want .../mesh", c.Mesh.StateDir)
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"neura_base_url": "https://api.neura.abhirupghosh.com",
+		"api_key": "sk-test",
+		"mesh": {"enabled": true, "state_dir": "~/.neura/custom-mesh"}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODE_TELEMETRY_CONFIG", cfgPath)
+	t.Setenv("CODE_TELEMETRY_NEURA_URL", "")
+	t.Setenv("CODE_TELEMETRY_API_KEY", "")
+
+	loaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.Mesh.Enabled || loaded.Mesh.ReportSeconds != 10 {
+		t.Fatalf("unexpected mesh config: %+v", loaded.Mesh)
+	}
+	wantDir := filepath.Join(home, ".neura", "custom-mesh")
+	if loaded.Mesh.StateDir != wantDir {
+		t.Fatalf("StateDir = %q, want %q", loaded.Mesh.StateDir, wantDir)
+	}
+	if len(loaded.Mesh.RepoOwnerAllowlist) != 1 || loaded.Mesh.RepoOwnerAllowlist[0] != "abhirupghosh" {
+		t.Fatalf("allowlist lost on partial mesh config: %v", loaded.Mesh.RepoOwnerAllowlist)
 	}
 }

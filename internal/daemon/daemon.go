@@ -18,6 +18,7 @@ import (
 	"github.com/abhirupghosh/code-telemetry/internal/conductor"
 	"github.com/abhirupghosh/code-telemetry/internal/config"
 	"github.com/abhirupghosh/code-telemetry/internal/cwdresolver"
+	"github.com/abhirupghosh/code-telemetry/internal/mesh"
 	"github.com/abhirupghosh/code-telemetry/internal/parser"
 	"github.com/abhirupghosh/code-telemetry/internal/sessionsync"
 	"github.com/abhirupghosh/code-telemetry/internal/sources"
@@ -40,6 +41,7 @@ type Daemon struct {
 	resolver *cwdresolver.Resolver
 	conduct  *conductor.Reader
 	commits  *commitlog.Tailer
+	mesh     *mesh.Reporter
 
 	// deviceID is the canonical Neura device_id stamped on every event
 	// batch. Empty until RegisterDevice succeeds; the server still
@@ -175,6 +177,22 @@ func New(cfg *config.Config, log *slog.Logger) (*Daemon, error) {
 			return nil, err
 		}
 		d.commits = tailer
+	}
+	if cfg.Mesh.Enabled {
+		reporter, err := mesh.New(mesh.Config{
+			Hostname:           cfg.Hostname,
+			OS:                 runtime.GOOS,
+			DaemonVersion:      version.Version,
+			ReportInterval:     time.Duration(cfg.Mesh.ReportSeconds) * time.Second,
+			RepoOwnerAllowlist: cfg.Mesh.RepoOwnerAllowlist,
+			StateDir:           cfg.Mesh.StateDir,
+			Uploader:           up,
+			Logger:             log,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.mesh = reporter
 	}
 	return d, nil
 }
@@ -377,6 +395,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 			defer d.wg.Done()
 			if err := d.commits.Start(ctx); err != nil {
 				d.log.Warn("commit log tailer exited", "err", err)
+			}
+		}()
+	}
+
+	if d.mesh != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			if err := d.mesh.Start(ctx); err != nil {
+				d.log.Warn("mesh reporter exited", "err", err)
 			}
 		}()
 	}
