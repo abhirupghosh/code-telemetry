@@ -193,6 +193,7 @@ func TestReporter_ClaudeRegistryLiveDeadAndTimestamps(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {
@@ -320,6 +321,7 @@ func TestReporter_MarkersAndDeadMarkerDeletion(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {
@@ -401,6 +403,7 @@ func TestReporter_MergesClaudeRegistryAndMarker(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {
@@ -460,6 +463,7 @@ func TestReporter_FilteringAllowlistValidationAndEmptySnapshot(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {
@@ -512,6 +516,7 @@ func TestReporter_CapsAt200Sessions(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {
@@ -544,6 +549,7 @@ func TestReporter_GitCacheRespectsTTL(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 		Now:                func() time.Time { return now },
 	})
@@ -634,6 +640,7 @@ func TestReporter_404BackoffViaHTTPTest(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           t.TempDir(),
 		ClaudeSessionsDir:  t.TempDir(),
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           client,
 		Logger:             slog.New(rec),
 	})
@@ -732,6 +739,7 @@ func TestGitRemoteAndTicketParsing(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           t.TempDir(),
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           up,
 	})
 	if err != nil {

@@ -14,20 +14,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/abhirupghosh/code-telemetry/internal/mesh/adapters"
 	"github.com/abhirupghosh/code-telemetry/internal/version"
 )
 
 const (
-	defaultReportInterval  = 10 * time.Second
-	defaultNotFoundBackoff = 10 * time.Minute
-	maxSessionsPerReport   = 200
+	defaultReportInterval   = 10 * time.Second
+	defaultNotFoundBackoff  = 10 * time.Minute
+	maxSessionsPerReport    = 200
+	maxWorkspaceScanEntries = 64
 )
 
 var (
-	sessionIDRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	sessionIDRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	validTools  = map[string]bool{
 		"claude": true, "codex": true, "grok": true,
 		"gemini": true, "t3": true, "devin": true,
+		"antigravity": true,
 	}
 	validSurfaces = map[string]bool{
 		"terminal": true, "background": true, "t3": true,
@@ -53,6 +56,9 @@ type Config struct {
 	RepoOwnerAllowlist []string
 	StateDir           string
 	ClaudeSessionsDir  string
+	T3UserdataDir      string
+	T3Binary           string
+	Adapters           *adapters.Registry
 	Uploader           Uploader
 	InboxClient        InboxClient // optional; defaults to Uploader if it implements InboxClient
 	Logger             *slog.Logger
@@ -67,16 +73,19 @@ type Config struct {
 type Reporter struct {
 	cfg         Config
 	log         *slog.Logger
+	homeDir     string
 	allowSet    map[string]bool
 	git         *gitCache
 	alive       func(int) bool
 	nowFn       func() time.Time
 	inboxClient InboxClient
+	adapters    *adapters.Registry
 
 	mu           sync.RWMutex
 	hostID       string
 	sessionIDs   map[sessionKey]string
 	liveSessions map[sessionKey]bool
+	liveTargets  map[sessionKey]adapters.Target
 	lastLive     map[sessionKey]time.Time
 }
 
@@ -112,6 +121,9 @@ func New(cfg Config) (*Reporter, error) {
 	if cfg.ClaudeSessionsDir == "" && home != "" {
 		cfg.ClaudeSessionsDir = filepath.Join(home, ".claude", "sessions")
 	}
+	if cfg.T3UserdataDir == "" && home != "" {
+		cfg.T3UserdataDir = filepath.Join(home, ".t3", "userdata")
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -130,6 +142,15 @@ func New(cfg Config) (*Reporter, error) {
 			inboxClient = ic
 		}
 	}
+	reg := cfg.Adapters
+	if reg == nil {
+		t3Dir := cfg.T3UserdataDir
+		reg = adapters.NewRegistry(
+			adapters.NewT3Adapter(cfg.T3Binary, func() bool {
+				return isT3ServerAlive(t3Dir, alive)
+			}),
+		)
+	}
 	allow := make(map[string]bool, len(cfg.RepoOwnerAllowlist))
 	for _, owner := range cfg.RepoOwnerAllowlist {
 		if o := strings.ToLower(strings.TrimSpace(owner)); o != "" {
@@ -139,13 +160,16 @@ func New(cfg Config) (*Reporter, error) {
 	return &Reporter{
 		cfg:          cfg,
 		log:          log,
+		homeDir:      home,
 		allowSet:     allow,
 		git:          newGitCache(nowFn),
 		alive:        alive,
 		nowFn:        nowFn,
 		inboxClient:  inboxClient,
+		adapters:     reg,
 		sessionIDs:   make(map[sessionKey]string),
 		liveSessions: make(map[sessionKey]bool),
+		liveTargets:  make(map[sessionKey]adapters.Target),
 		lastLive:     make(map[sessionKey]time.Time),
 	}, nil
 }
@@ -172,6 +196,15 @@ func (r *Reporter) IsLiveSession(tool, sid string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.liveSessions[sessionKey{tool: tool, sid: sid}]
+}
+
+// LiveTarget returns the wake Target metadata for (tool, sid) from the most
+// recent reported live session snapshot.
+func (r *Reporter) LiveTarget(tool, sid string) (adapters.Target, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.liveTargets[sessionKey{tool: tool, sid: sid}]
+	return t, ok
 }
 
 func (r *Reporter) lastLiveAt(tool, sid string) (time.Time, bool) {
@@ -211,6 +244,8 @@ func (r *Reporter) Start(ctx context.Context) error {
 				Reporter:        r,
 				Client:          r.inboxClient,
 				StateDir:        r.cfg.StateDir,
+				Adapters:        r.adapters,
+				LiveTarget:      r.LiveTarget,
 				NotFoundBackoff: r.cfg.NotFoundBackoff,
 				Logger:          r.log,
 				Now:             r.nowFn,
@@ -249,16 +284,23 @@ func (r *Reporter) ReportOnce(ctx context.Context) error {
 	if err != nil {
 		r.log.Warn("mesh: read marker sessions failed", "err", err)
 	}
+	t3Sessions, claimedNativeIDs, err := collectT3Sessions(ctx, r.cfg.T3UserdataDir, r.alive, r.nowFn())
+	if err != nil {
+		r.log.Warn("mesh: read t3 sessions failed", "err", err)
+	}
 
-	merged := mergeSessions(claudeSessions, markerSessions)
+	merged := mergeSessions(claudeSessions, markerSessions, t3Sessions, claimedNativeIDs)
 	sessions := r.filterAndEnrich(ctx, merged)
+
+	caps := []string{"hook-inbox"}
+	caps = append(caps, r.adapters.Capabilities()...)
 
 	req := HostReport{
 		Contract:      1,
 		Hostname:      truncateRunes(r.cfg.Hostname, 255),
 		OS:            truncateRunes(r.cfg.OS, 64),
 		DaemonVersion: truncateRunes(r.cfg.DaemonVersion, 64),
-		Capabilities:  []string{"hook-inbox"},
+		Capabilities:  caps,
 		Sessions:      sessions,
 	}
 	resp, err := r.cfg.Uploader.ReportMeshHost(ctx, req)
@@ -271,8 +313,11 @@ func (r *Reporter) ReportOnce(ctx context.Context) error {
 		nextIDs[sessionKey{tool: s.Tool, sid: s.ExternalSessionID}] = s.SessionID
 	}
 	nextLive := make(map[sessionKey]bool, len(sessions))
+	nextTargets := make(map[sessionKey]adapters.Target, len(sessions))
 	for _, s := range sessions {
-		nextLive[sessionKey{tool: s.Tool, sid: s.ExternalSessionID}] = true
+		k := sessionKey{tool: s.Tool, sid: s.ExternalSessionID}
+		nextLive[k] = true
+		nextTargets[k] = targetOf(s)
 	}
 
 	now := r.nowFn()
@@ -282,6 +327,7 @@ func (r *Reporter) ReportOnce(ctx context.Context) error {
 	}
 	r.sessionIDs = nextIDs
 	r.liveSessions = nextLive
+	r.liveTargets = nextTargets
 	for k := range nextLive {
 		r.lastLive[k] = now
 	}
@@ -297,17 +343,35 @@ func (r *Reporter) ReportOnce(ctx context.Context) error {
 	return nil
 }
 
-func mergeSessions(claude, markers []Session) []Session {
-	byKey := make(map[sessionKey]Session, len(claude)+len(markers))
+func targetOf(s Session) adapters.Target {
+	return adapters.Target{
+		Tool:              s.Tool,
+		ExternalSessionID: s.ExternalSessionID,
+		Surface:           s.Surface,
+		State:             s.State,
+		Cwd:               s.cwd,
+		TmuxPane:          s.tmuxPane,
+		Pid:               s.pid,
+	}
+}
+
+func mergeSessions(claude, markers, t3 []Session, claimedNativeIDs map[string]bool) []Session {
+	byKey := make(map[sessionKey]Session, len(claude)+len(markers)+len(t3))
 	hasMarker := make(map[sessionKey]bool, len(markers))
 
 	for _, m := range markers {
+		if claimedNativeIDs[m.ExternalSessionID] {
+			continue
+		}
 		k := sessionKey{tool: m.Tool, sid: m.ExternalSessionID}
 		hasMarker[k] = true
 		m.Reach = "next_turn"
 		byKey[k] = m
 	}
 	for _, c := range claude {
+		if claimedNativeIDs[c.ExternalSessionID] {
+			continue
+		}
 		k := sessionKey{tool: c.Tool, sid: c.ExternalSessionID}
 		if prev, exists := byKey[k]; exists {
 			// Registry state, surface, and name win; fill gaps from prior/marker.
@@ -330,6 +394,32 @@ func mergeSessions(claude, markers []Session) []Session {
 			c.Reach = "notify_only"
 		}
 		byKey[k] = c
+	}
+	for _, ts := range t3 {
+		k := sessionKey{tool: ts.Tool, sid: ts.ExternalSessionID}
+		if prev, exists := byKey[k]; exists {
+			if ts.cwd == "" {
+				ts.cwd = prev.cwd
+			}
+			if ts.StartedAt == nil {
+				ts.StartedAt = prev.StartedAt
+			}
+			if ts.LastActivityAt == nil {
+				ts.LastActivityAt = prev.LastActivityAt
+			}
+			if ts.tmuxPane == "" {
+				ts.tmuxPane = prev.tmuxPane
+			}
+			if ts.pid == 0 {
+				ts.pid = prev.pid
+			}
+		}
+		if hasMarker[k] {
+			ts.Reach = "next_turn"
+		} else {
+			ts.Reach = "notify_only"
+		}
+		byKey[k] = ts
 	}
 
 	keys := make([]sessionKey, 0, len(byKey))
@@ -364,12 +454,42 @@ func (r *Reporter) filterAndEnrich(ctx context.Context, in []Session) []Session 
 			continue
 		}
 		gi := r.git.resolve(ctx, s.cwd)
-		if gi.Repo == "" || !r.ownerAllowed(gi.Repo) {
+		if gi.Repo != "" {
+			if !r.ownerAllowed(gi.Repo) {
+				continue
+			}
+			s.Repo = gi.Repo
+			if gi.Branch != "" {
+				s.Branch = truncateRunes(gi.Branch, 255)
+				s.TicketID = gi.TicketID
+			} else if s.Branch != "" {
+				s.Branch = truncateRunes(s.Branch, 255)
+				s.TicketID = extractTicketID(s.Repo, s.Branch)
+			}
+		} else if s.Surface == "t3" && s.cwd != "" &&
+			filepath.Clean(s.cwd) != string(filepath.Separator) &&
+			(r.homeDir == "" || filepath.Clean(s.cwd) != filepath.Clean(r.homeDir)) {
+			wsGI, ok := r.resolveT3Workspace(ctx, s.cwd)
+			if !ok {
+				continue
+			}
+			if wsGI.Repo != "" {
+				s.Repo = wsGI.Repo
+				if wsGI.Branch != "" {
+					s.Branch = truncateRunes(wsGI.Branch, 255)
+					s.TicketID = wsGI.TicketID
+				} else if s.Branch != "" {
+					s.Branch = truncateRunes(s.Branch, 255)
+					s.TicketID = extractTicketID(s.Repo, s.Branch)
+				}
+			} else {
+				s.Repo = ""
+				s.Branch = truncateRunes(s.Branch, 255)
+				s.TicketID = ""
+			}
+		} else {
 			continue
 		}
-		s.Repo = gi.Repo
-		s.Branch = truncateRunes(gi.Branch, 255)
-		s.TicketID = gi.TicketID
 		s.Name = truncateRunes(s.Name, 255)
 		if !validSurfaces[s.Surface] {
 			s.Surface = "terminal"
@@ -377,9 +497,53 @@ func (r *Reporter) filterAndEnrich(ctx context.Context, in []Session) []Session 
 		if !validLiveStates[s.State] {
 			s.State = "unknown"
 		}
+		if r.adapters.For(targetOf(s)) != nil {
+			s.Reach = "wake"
+		}
 		out = append(out, s)
 	}
 	return out
+}
+
+// resolveT3Workspace inspects immediate non-symlink subdirectories of a T3
+// workspace root or multi-repo worktree (up to 64 entries).
+//   - Exactly 1 allowed repo subdir -> returns (that subdir's gitInfo, true)
+//   - >1 allowed repo subdirs       -> returns (empty gitInfo, true)
+//   - 0 allowed repo subdirs        -> returns (empty gitInfo, false)
+func (r *Reporter) resolveT3Workspace(ctx context.Context, cwd string) (gitInfo, bool) {
+	entries, err := os.ReadDir(cwd)
+	if err != nil {
+		return gitInfo{}, false
+	}
+	var firstAllowed gitInfo
+	allowedCount := 0
+	scanned := 0
+	for _, ent := range entries {
+		if ctx.Err() != nil {
+			return gitInfo{}, false
+		}
+		if ent.Type()&os.ModeSymlink != 0 || !ent.IsDir() {
+			continue
+		}
+		scanned++
+		if scanned > maxWorkspaceScanEntries {
+			break
+		}
+		sub := filepath.Join(cwd, ent.Name())
+		gi := r.git.resolve(ctx, sub)
+		if gi.Repo != "" && r.ownerAllowed(gi.Repo) {
+			allowedCount++
+			if allowedCount == 1 {
+				firstAllowed = gi
+			} else {
+				return gitInfo{}, true
+			}
+		}
+	}
+	if allowedCount == 1 {
+		return firstAllowed, true
+	}
+	return gitInfo{}, false
 }
 
 func (r *Reporter) ownerAllowed(repo string) bool {
@@ -391,6 +555,9 @@ func (r *Reporter) ownerAllowed(repo string) bool {
 }
 
 func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	if len(s) <= max {
 		return s
 	}

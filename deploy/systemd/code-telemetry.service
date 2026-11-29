@@ -146,10 +146,10 @@ BindReadOnlyPaths=%h/.local/bin %h/.local/share/code-telemetry
 # needs no new writable path. It is deliberately not PrivateTmp's /tmp: that
 # is often tmpfs, whose pages count against MemoryHigh= above.
 # The Agent Mesh inbox/ack loops (internal/mesh) also write inbox envelopes and
-# drain acked/ files under ~/.neura/mesh when mesh.enabled=true. The leading '-'
-# makes the bind optional so hosts with mesh disabled (no ~/.neura/mesh dir yet)
-# still start normally.
-BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry -%h/.neura/mesh
+# drain acked/ files under ~/.neura/mesh when mesh.enabled=true, and the T3 Code
+# collector reads WAL-mode ~/.t3/userdata/statev2.sqlite (requiring -shm access).
+# Leading '-' keeps both binds optional when those dirs do not exist.
+BindPaths=%h/.local/state/code-telemetry %h/.cache/code-telemetry -%h/.neura/mesh -%h/.t3/userdata
 
 # The read-only %h view above exists so git can see clones. It must not also
 # expose credentials to a process that parses transcript text and runs git:

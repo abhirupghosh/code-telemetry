@@ -53,7 +53,7 @@ func TestUnitSandboxUnchangedByNativeTransport(t *testing.T) {
 		"ProtectSystem":   "strict",
 		"ProtectHome":     "tmpfs",
 		"ReadWritePaths":  "%t",
-		"BindPaths":       "%h/.local/state/code-telemetry %h/.cache/code-telemetry -%h/.neura/mesh",
+		"BindPaths":       "%h/.local/state/code-telemetry %h/.cache/code-telemetry -%h/.neura/mesh -%h/.t3/userdata",
 	} {
 		if got := unitDirective(t, key); len(got) != 1 || got[0] != want {
 			t.Errorf("%s=%v; want exactly %q", key, got, want)

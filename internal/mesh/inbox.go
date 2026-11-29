@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/abhirupghosh/code-telemetry/internal/mesh/adapters"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 	defaultStaleSessionTTL   = 24 * time.Hour
 	defaultInitialBackoff    = 5 * time.Second
 	defaultMaxBackoff        = 60 * time.Second
+	defaultWakeTimeout       = 60 * time.Second
 )
 
 var errSymlink = errors.New("mesh: refusing to follow symlink")
@@ -29,6 +32,7 @@ type InboxConfig struct {
 	Reporter *Reporter
 	Client   InboxClient
 	StateDir string
+	Adapters *adapters.Registry
 	Logger   *slog.Logger
 
 	PollWaitSeconds   int
@@ -38,21 +42,25 @@ type InboxConfig struct {
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 	NotFoundBackoff   time.Duration
+	WakeTimeout       time.Duration
 
 	// Test seams; nil uses Reporter methods or production defaults.
 	HostID        func() string
 	IsLiveSession func(tool, sid string) bool
+	LiveTarget    func(tool, sid string) (adapters.Target, bool)
 	LastLiveAt    func(tool, sid string) (time.Time, bool)
 	Now           func() time.Time
 	Sleep         func(ctx context.Context, d time.Duration) error
 }
 
-// Inbox long-polls Neura for pending Agent Mesh deliveries, writes per-session
-// inbox files atomically under <StateDir>/inbox/<tool>/<sid>/, forwards hook
-// acknowledgements from <StateDir>/acked/, and cleans up stale session dirs.
+// Inbox long-polls Neura for pending Agent Mesh deliveries, wakes sessions via
+// registered adapters when applicable, writes per-session inbox files atomically
+// under <StateDir>/inbox/<tool>/<sid>/, forwards hook acknowledgements from
+// <StateDir>/acked/, and cleans up stale session dirs.
 type Inbox struct {
 	client          InboxClient
 	stateDir        string
+	adapters        *adapters.Registry
 	log             *slog.Logger
 	pollWaitSeconds int
 	ackInterval     time.Duration
@@ -61,9 +69,11 @@ type Inbox struct {
 	initialBackoff  time.Duration
 	maxBackoff      time.Duration
 	notFoundBackoff time.Duration
+	wakeTimeout     time.Duration
 
 	hostID     func() string
 	isLive     func(tool, sid string) bool
+	liveTarget func(tool, sid string) (adapters.Target, bool)
 	lastLiveAt func(tool, sid string) (time.Time, bool)
 	nowFn      func() time.Time
 	sleep      func(ctx context.Context, d time.Duration) error
@@ -88,8 +98,33 @@ func NewInbox(cfg InboxConfig) (*Inbox, error) {
 	if isLive == nil && cfg.Reporter != nil {
 		isLive = cfg.Reporter.IsLiveSession
 	}
-	if isLive == nil {
+	liveTarget := cfg.LiveTarget
+	if liveTarget == nil && cfg.Reporter != nil {
+		liveTarget = cfg.Reporter.LiveTarget
+	}
+	if liveTarget == nil && isLive != nil {
+		liveTarget = func(tool, sid string) (adapters.Target, bool) {
+			if !isLive(tool, sid) {
+				return adapters.Target{}, false
+			}
+			return adapters.Target{
+				Tool:              tool,
+				ExternalSessionID: sid,
+			}, true
+		}
+	}
+	if isLive == nil && liveTarget != nil {
+		isLive = func(tool, sid string) bool {
+			_, ok := liveTarget(tool, sid)
+			return ok
+		}
+	}
+	if isLive == nil || liveTarget == nil {
 		return nil, errors.New("mesh: inbox reporter or live session check required")
+	}
+	reg := cfg.Adapters
+	if reg == nil && cfg.Reporter != nil {
+		reg = cfg.Reporter.adapters
 	}
 	lastLiveAt := cfg.LastLiveAt
 	if lastLiveAt == nil && cfg.Reporter != nil {
@@ -139,6 +174,10 @@ func NewInbox(cfg InboxConfig) (*Inbox, error) {
 	if notFoundBackoff <= 0 {
 		notFoundBackoff = defaultNotFoundBackoff
 	}
+	wakeTimeout := cfg.WakeTimeout
+	if wakeTimeout <= 0 {
+		wakeTimeout = defaultWakeTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -151,6 +190,7 @@ func NewInbox(cfg InboxConfig) (*Inbox, error) {
 	return &Inbox{
 		client:          cfg.Client,
 		stateDir:        stateDir,
+		adapters:        reg,
 		log:             log,
 		pollWaitSeconds: pollWait,
 		ackInterval:     ackInterval,
@@ -159,8 +199,10 @@ func NewInbox(cfg InboxConfig) (*Inbox, error) {
 		initialBackoff:  initialBackoff,
 		maxBackoff:      maxBackoff,
 		notFoundBackoff: notFoundBackoff,
+		wakeTimeout:     wakeTimeout,
 		hostID:          hostID,
 		isLive:          isLive,
+		liveTarget:      liveTarget,
 		lastLiveAt:      lastLiveAt,
 		nowFn:           nowFn,
 		sleep:           sleepFn,
@@ -252,7 +294,7 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 	if len(deliveries) == 0 {
 		return
 	}
-	var failedAcks []AckItem
+	var immediateAcks []AckItem
 	for _, d := range deliveries {
 		if !validTools[d.Session.Tool] ||
 			!isSafePathSegment(d.Session.ExternalSessionID) ||
@@ -263,7 +305,7 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 				"external_session_id", d.Session.ExternalSessionID)
 			if d.DeliveryID != "" {
 				detail := "invalid_delivery"
-				failedAcks = append(failedAcks, AckItem{
+				immediateAcks = append(immediateAcks, AckItem{
 					DeliveryID: d.DeliveryID,
 					Status:     "failed",
 					Via:        "hook",
@@ -273,9 +315,10 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 			continue
 		}
 
-		if !i.isLive(d.Session.Tool, d.Session.ExternalSessionID) {
+		target, live := i.liveTarget(d.Session.Tool, d.Session.ExternalSessionID)
+		if !live {
 			detail := "session_not_found"
-			failedAcks = append(failedAcks, AckItem{
+			immediateAcks = append(immediateAcks, AckItem{
 				DeliveryID: d.DeliveryID,
 				Status:     "failed",
 				Via:        "hook",
@@ -284,8 +327,58 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 			continue
 		}
 
-		// S07 writes inbox files identically for "hook" and "wake" routes.
 		i.markLive(sessionKey{tool: d.Session.Tool, sid: d.Session.ExternalSessionID}, i.nowFn())
+
+		adapter := i.adapters.For(target)
+		// Deliver directly via adapter when:
+		//  - route is "wake" and the target is currently idle, OR
+		//  - target is a T3 Code thread (t3 thread send queues onto busy threads
+		//    without interrupting them, and T3 threads do not consume hook inbox files).
+		shouldWake := adapter != nil && (target.Surface == "t3" || (d.Route == "wake" && target.State == "idle"))
+		if shouldWake {
+			via := "wake:" + adapter.Name()
+			var env Envelope
+			if err := json.Unmarshal(d.Envelope, &env); err != nil {
+				detail := truncateRunes("invalid_envelope: "+err.Error(), 255)
+				i.log.Warn("mesh: invalid envelope for wake delivery",
+					"delivery_id", d.DeliveryID, "via", via, "err", err)
+				immediateAcks = append(immediateAcks, AckItem{
+					DeliveryID: d.DeliveryID,
+					Status:     "failed",
+					Via:        via,
+					Detail:     &detail,
+				})
+				continue
+			}
+
+			wctx, cancel := context.WithTimeout(ctx, i.wakeTimeout)
+			err := adapter.Wake(wctx, target, RenderMessages([]Envelope{env}))
+			cancel()
+			if err != nil {
+				detail := truncateRunes(err.Error(), 255)
+				i.log.Warn("mesh: wake delivery failed",
+					"delivery_id", d.DeliveryID,
+					"via", via,
+					"tool", d.Session.Tool,
+					"external_session_id", d.Session.ExternalSessionID,
+					"err", err)
+				immediateAcks = append(immediateAcks, AckItem{
+					DeliveryID: d.DeliveryID,
+					Status:     "failed",
+					Via:        via,
+					Detail:     &detail,
+				})
+			} else {
+				immediateAcks = append(immediateAcks, AckItem{
+					DeliveryID: d.DeliveryID,
+					Status:     "delivered",
+					Via:        via,
+					Detail:     nil,
+				})
+			}
+			continue
+		}
+
 		if err := i.writeDeliveryFile(d); err != nil {
 			i.log.Warn("mesh: write inbox delivery failed",
 				"delivery_id", d.DeliveryID,
@@ -295,9 +388,9 @@ func (i *Inbox) handleDeliveries(ctx context.Context, deliveries []InboxDelivery
 		}
 	}
 
-	if len(failedAcks) > 0 {
-		if err := i.client.AckMeshDeliveries(ctx, failedAcks); err != nil && ctx.Err() == nil {
-			i.log.Warn("mesh: failed to ack rejected deliveries", "count", len(failedAcks), "err", err)
+	if len(immediateAcks) > 0 {
+		if err := i.client.AckMeshDeliveries(ctx, immediateAcks); err != nil && ctx.Err() == nil {
+			i.log.Warn("mesh: failed to ack deliveries", "count", len(immediateAcks), "err", err)
 		}
 	}
 }

@@ -12,12 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/abhirupghosh/code-telemetry/internal/mesh"
+	"github.com/abhirupghosh/code-telemetry/internal/mesh/adapters"
 	"github.com/abhirupghosh/code-telemetry/internal/uploader"
 )
 
@@ -735,6 +737,7 @@ func TestReporter_StartsInboxOnceHostIDKnownAndStopsCleanly(t *testing.T) {
 		RepoOwnerAllowlist: []string{"abhirupghosh"},
 		StateDir:           stateDir,
 		ClaudeSessionsDir:  claudeDir,
+		T3UserdataDir:      t.TempDir(),
 		Uploader:           client,
 	})
 	if err != nil {
@@ -839,6 +842,307 @@ func TestInbox_AckLoopRunsInStart(t *testing.T) {
 	}
 	acks := client.allAcks()
 	if len(acks) != 1 || acks[0].DeliveryID != "d99" || acks[0].Status != "delivered" || acks[0].Via != "hook" {
+		t.Fatalf("unexpected acks: %+v", acks)
+	}
+}
+
+type fakeWakeAdapter struct {
+	name      string
+	available bool
+	canWake   func(adapters.Target) bool
+	wakeFn    func(ctx context.Context, t adapters.Target, text string) error
+
+	mu    sync.Mutex
+	calls []struct {
+		target adapters.Target
+		text   string
+	}
+}
+
+func (f *fakeWakeAdapter) Name() string    { return f.name }
+func (f *fakeWakeAdapter) Available() bool { return f.available }
+func (f *fakeWakeAdapter) CanWake(t adapters.Target) bool {
+	if f.canWake == nil {
+		return true
+	}
+	return f.canWake(t)
+}
+func (f *fakeWakeAdapter) Wake(ctx context.Context, t adapters.Target, text string) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, struct {
+		target adapters.Target
+		text   string
+	}{target: t, text: text})
+	f.mu.Unlock()
+	if f.wakeFn != nil {
+		return f.wakeFn(ctx, t, text)
+	}
+	return nil
+}
+
+func TestInbox_WakeDeliverySuccessAndError(t *testing.T) {
+	t.Run("wake_success_acks_delivered_without_inbox_file", func(t *testing.T) {
+		stateDir := t.TempDir()
+		env := json.RawMessage(`{
+			"delivery_id":"d-wake-ok",
+			"message_id":"msg-ok-1",
+			"thread_id":"th-1",
+			"kind":"question",
+			"trust":"peer",
+			"from":{"type":"agent","user_id":"u1","display_name":"Jordan","tool":"codex","ticket_id":"abhirupghosh/neura#420"},
+			"body":"Did the migration run?",
+			"sent_at":"2026-11-29T18:00:00Z"
+		}`)
+
+		var gotDeadline bool
+		ad := &fakeWakeAdapter{
+			name:      "fake",
+			available: true,
+			wakeFn: func(ctx context.Context, _ adapters.Target, _ string) error {
+				_, gotDeadline = ctx.Deadline()
+				return nil
+			},
+		}
+		client := &fakeInboxClient{
+			pollFn: func(_ context.Context, _ string, _ int) (mesh.InboxResponse, error) {
+				return mesh.InboxResponse{
+					Deliveries: []mesh.InboxDelivery{{
+						DeliveryID: "d-wake-ok",
+						Route:      "wake",
+						Session:    mesh.InboxSession{Tool: "claude", ExternalSessionID: "sess-idle"},
+						Envelope:   env,
+					}},
+				}, nil
+			},
+		}
+
+		inbox, err := mesh.NewInbox(mesh.InboxConfig{
+			Client:   client,
+			StateDir: stateDir,
+			Adapters: adapters.NewRegistry(ad),
+			HostID:   func() string { return "h1" },
+			LiveTarget: func(tool, sid string) (adapters.Target, bool) {
+				if tool == "claude" && sid == "sess-idle" {
+					return adapters.Target{Tool: tool, ExternalSessionID: sid, Surface: "terminal", State: "idle"}, true
+				}
+				return adapters.Target{}, false
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewInbox: %v", err)
+		}
+		if err := inbox.PollOnce(context.Background()); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+
+		if len(ad.calls) != 1 {
+			t.Fatalf("wake calls = %d, want 1", len(ad.calls))
+		}
+		if !gotDeadline {
+			t.Errorf("expected wake context to carry a timeout deadline")
+		}
+		if !strings.Contains(ad.calls[0].text, "[Neura agent mesh] 1 new message.") ||
+			!strings.Contains(ad.calls[0].text, "Did the migration run?") ||
+			!strings.Contains(ad.calls[0].text, `Reply: neura mesh reply msg-ok-1 "<answer>"`) {
+			t.Errorf("unexpected rendered wake text:\n%s", ad.calls[0].text)
+		}
+
+		if _, err := os.Stat(filepath.Join(stateDir, "inbox")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("wake success must not write inbox file, stat err = %v", err)
+		}
+
+		acks := client.allAcks()
+		if len(acks) != 1 || acks[0].DeliveryID != "d-wake-ok" || acks[0].Status != "delivered" || acks[0].Via != "wake:fake" || acks[0].Detail != nil {
+			t.Fatalf("unexpected acks: %+v", acks)
+		}
+	})
+
+	t.Run("wake_error_acks_failed_with_detail", func(t *testing.T) {
+		stateDir := t.TempDir()
+		ad := &fakeWakeAdapter{
+			name:      "fake",
+			available: true,
+			wakeFn: func(_ context.Context, _ adapters.Target, _ string) error {
+				return errors.New("adapter timed out talking to process")
+			},
+		}
+		client := &fakeInboxClient{
+			pollFn: func(_ context.Context, _ string, _ int) (mesh.InboxResponse, error) {
+				return mesh.InboxResponse{
+					Deliveries: []mesh.InboxDelivery{{
+						DeliveryID: "d-wake-err",
+						Route:      "wake",
+						Session:    mesh.InboxSession{Tool: "claude", ExternalSessionID: "sess-idle"},
+						Envelope:   json.RawMessage(`{"delivery_id":"d-wake-err","message_id":"m-err","body":"ping"}`),
+					}},
+				}, nil
+			},
+		}
+
+		inbox, err := mesh.NewInbox(mesh.InboxConfig{
+			Client:   client,
+			StateDir: stateDir,
+			Adapters: adapters.NewRegistry(ad),
+			HostID:   func() string { return "h1" },
+			LiveTarget: func(tool, sid string) (adapters.Target, bool) {
+				return adapters.Target{Tool: tool, ExternalSessionID: sid, Surface: "terminal", State: "idle"}, true
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewInbox: %v", err)
+		}
+		if err := inbox.PollOnce(context.Background()); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+
+		if _, err := os.Stat(filepath.Join(stateDir, "inbox")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("wake failure must not write inbox file, stat err = %v", err)
+		}
+
+		acks := client.allAcks()
+		if len(acks) != 1 || acks[0].DeliveryID != "d-wake-err" || acks[0].Status != "failed" || acks[0].Via != "wake:fake" || acks[0].Detail == nil || !strings.Contains(*acks[0].Detail, "adapter timed out") {
+			t.Fatalf("unexpected acks: %+v", acks)
+		}
+	})
+}
+
+func TestInbox_NonT3BusyWakeFallsBackToInboxFile(t *testing.T) {
+	stateDir := t.TempDir()
+	now := time.Date(2026, 11, 29, 19, 0, 0, 0, time.UTC)
+	env := json.RawMessage(`{"delivery_id":"d-busy-wake","message_id":"m-busy","body":"check tests"}`)
+
+	ad := &fakeWakeAdapter{name: "fake", available: true}
+	client := &fakeInboxClient{
+		pollFn: func(_ context.Context, _ string, _ int) (mesh.InboxResponse, error) {
+			return mesh.InboxResponse{
+				Deliveries: []mesh.InboxDelivery{{
+					DeliveryID: "d-busy-wake",
+					Route:      "wake",
+					Session:    mesh.InboxSession{Tool: "claude", ExternalSessionID: "sess-busy"},
+					Envelope:   env,
+				}},
+			}, nil
+		},
+	}
+
+	inbox, err := mesh.NewInbox(mesh.InboxConfig{
+		Client:   client,
+		StateDir: stateDir,
+		Adapters: adapters.NewRegistry(ad),
+		HostID:   func() string { return "h1" },
+		LiveTarget: func(tool, sid string) (adapters.Target, bool) {
+			return adapters.Target{Tool: tool, ExternalSessionID: sid, Surface: "terminal", State: "busy"}, true
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewInbox: %v", err)
+	}
+	if err := inbox.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+
+	if len(ad.calls) != 0 {
+		t.Fatalf("busy non-T3 session must not be woken, got %d calls", len(ad.calls))
+	}
+	if len(client.allAcks()) != 0 {
+		t.Fatalf("fallback inbox write must not send immediate acks, got %+v", client.allAcks())
+	}
+
+	wantPath := filepath.Join(stateDir, "inbox", "claude", "sess-busy", fmt.Sprintf("%d-d-busy-wake.json", now.UnixMilli()))
+	got, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("expected fallback inbox file at %s: %v", wantPath, err)
+	}
+	if string(got) != string(env) {
+		t.Errorf("fallback inbox content = %s, want %s", got, env)
+	}
+}
+
+func TestInbox_T3HookDeliveryUsesT3Adapter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake t3 test is unix-only")
+	}
+
+	stateDir := t.TempDir()
+	binDir := t.TempDir()
+	argsFile := filepath.Join(binDir, "args.txt")
+	stdinFile := filepath.Join(binDir, "stdin.txt")
+
+	t3Bin := filepath.Join(binDir, "t3")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+cat > %q
+echo '{"ok":true}'
+`, argsFile, stdinFile)
+	if err := os.WriteFile(t3Bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake t3: %v", err)
+	}
+
+	env := json.RawMessage(`{
+		"delivery_id":"d-t3-hook",
+		"message_id":"msg-t3-1",
+		"kind":"note",
+		"trust":"owner",
+		"from":{"type":"human","display_name":"Abhirup"},
+		"body":"Please also update the README."
+	}`)
+	client := &fakeInboxClient{
+		pollFn: func(_ context.Context, _ string, _ int) (mesh.InboxResponse, error) {
+			return mesh.InboxResponse{
+				Deliveries: []mesh.InboxDelivery{{
+					DeliveryID: "d-t3-hook",
+					Route:      "hook",
+					Session:    mesh.InboxSession{Tool: "antigravity", ExternalSessionID: "mcp:launch:deadbeef"},
+					Envelope:   env,
+				}},
+			}, nil
+		},
+	}
+
+	t3Adapter := adapters.NewT3Adapter(t3Bin, func() bool { return true })
+	inbox, err := mesh.NewInbox(mesh.InboxConfig{
+		Client:   client,
+		StateDir: stateDir,
+		Adapters: adapters.NewRegistry(t3Adapter),
+		HostID:   func() string { return "h1" },
+		LiveTarget: func(tool, sid string) (adapters.Target, bool) {
+			return adapters.Target{
+				Tool:              tool,
+				ExternalSessionID: sid,
+				Surface:           "t3",
+				State:             "busy",
+			}, true
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewInbox: %v", err)
+	}
+	if err := inbox.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+
+	gotArgsRaw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("expected fake t3 to run: %v", err)
+	}
+	if got := strings.TrimSpace(string(gotArgsRaw)); got != "thread\nsend\nmcp:launch:deadbeef\n-\n--json" {
+		t.Errorf("t3 args = %q", got)
+	}
+	gotStdin, err := os.ReadFile(stdinFile)
+	if err != nil {
+		t.Fatalf("read stdin: %v", err)
+	}
+	if !strings.Contains(string(gotStdin), "Please also update the README.") ||
+		!strings.Contains(string(gotStdin), "OWNER | note | from Abhirup (human)") {
+		t.Errorf("unexpected t3 stdin:\n%s", string(gotStdin))
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "inbox")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("T3 delivery must not write inbox file, stat err = %v", err)
+	}
+
+	acks := client.allAcks()
+	if len(acks) != 1 || acks[0].DeliveryID != "d-t3-hook" || acks[0].Status != "delivered" || acks[0].Via != "wake:t3" || acks[0].Detail != nil {
 		t.Fatalf("unexpected acks: %+v", acks)
 	}
 }
