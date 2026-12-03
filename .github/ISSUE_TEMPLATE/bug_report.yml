@@ -1,0 +1,77 @@
+name: Bug report
+description: Report something in code-telemetry that does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Security issues:** do not file them here. Use private vulnerability reporting instead (see SECURITY.md).
+
+        **Privacy:** do not paste real transcripts, prompts, tokens, private repository URLs, or other personal data. Redact or replace them with synthetic examples.
+  - type: input
+    id: version
+    attributes:
+      label: Daemon version
+      description: Output of `code-telemetry --version`.
+      placeholder: "v0.1.0 (commit abc1234, built 2026-01-01T00:00:00Z)"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (launchd)
+        - Linux (systemd user unit)
+        - Linux (other / run manually)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version and architecture
+      placeholder: "macOS 15.2 arm64, Ubuntu 24.04 amd64, ..."
+    validations:
+      required: true
+  - type: input
+    id: agents
+    attributes:
+      label: AI coding tools involved
+      description: Which transcript sources are affected, and their versions if known.
+      placeholder: "Claude Code 2.x, Codex CLI 0.x, ..."
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you see, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install with ...
+        2. Start a session in ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        Daemon logs (`journalctl --user -u code-telemetry` on Linux, or the launchd log files on macOS) and health files. Remove any personal data first.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed tokens, transcript contents, and other personal data from this report.
+          required: true

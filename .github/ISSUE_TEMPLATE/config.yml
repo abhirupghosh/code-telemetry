@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/abhirupghosh/code-telemetry/security/advisories/new
+    about: Please report security issues privately, not as public issues. See SECURITY.md.
+  - name: Contributing guide
+    url: https://github.com/abhirupghosh/code-telemetry/blob/main/CONTRIBUTING.md
+    about: Development setup, required checks, and pull request expectations.
