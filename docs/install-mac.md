@@ -9,7 +9,8 @@ Neura CLI supports the required watch protocol.
 ## Telemetry and native capture
 
 Alongside native capture, the daemon ships transcript events, prompt history,
-Codex SQLite logs, and memory/instruction metadata. Claude project/global
+and memory/instruction metadata. Codex SQLite logs are not shipped yet: the
+daemon opens the logs database, but its sync step is currently a no-op. Claude project/global
 memory and Codex/Grok memory trees are watched without walking whole provider
 homes; Grok `prompt_context.json` is also ingested. Git context resolves both
 session cwd and touched paths by physical path while repositories exist.
@@ -24,11 +25,11 @@ enrichment uploads with backoff while preserving their backlog.
 
 ## Prerequisites
 
-- Go 1.25+ / make for a source build, or an approved prebuilt Go binary.
-- git, approved uv 0.12.23, approved Neura wheelhouse/lock digest.
-- Existing enrolled personal Neura identity for the user service. Secrets
-  remain in Infisical; installation creates no new credentials. Existing
-  trusted local enrollment can still be consumed for compatibility.
+- Go 1.25+ / make for a source build, or a prebuilt Go binary you trust.
+- git, uv 0.12.23, and a Neura CLI wheelhouse with a known lock digest.
+- An existing personal Neura API token for the user service, supplied by
+  your own secret manager or an existing local enrollment. Installation
+  creates no new credentials.
 - A logged-in macOS GUI user session for `launchctl bootstrap gui/$(id -u)`.
 
 Do not modify, restart, vacuum or move Conductor.app or its database. The
@@ -38,7 +39,7 @@ native history automatically.
 
 ## Install / upgrade
 
-After deployment approval, from the companion repository:
+From a checkout of this repository:
 
 ```sh
 NEURA_CLI_BUNDLE=/absolute/path/to/approved/bundle \
@@ -52,9 +53,9 @@ the Go binary and `code-telemetry-run` wrapper, and renders the launchd
 template with this user's HOME using plistlib (no secrets in plist).
 It preserves existing configuration and refuses to enable an unenrolled
 service. The wrapper uses existing trusted `~/.config/code-telemetry/env`
-when present and then execs the Go daemon. For an Infisical-only service
-integration, deployment owners must supply the established credential
-wrapper rather than write new tokens to plist/config files.
+when present and then execs the Go daemon. If you inject the token from a
+secret manager instead, supply your own credential wrapper rather than
+writing tokens to plist/config files.
 
 The agent is `~/Library/LaunchAgents/ai.neura.code-telemetry.plist`.
 Upgrades unload/reload **only** that user agent. launchd starts it at login,
@@ -72,7 +73,7 @@ cat ~/.local/state/code-telemetry/sessions-health.json
 
 Always check native health separately from launchd process status. Unknown,
 stale or skipped/failed polls are not successful session shipping. Default
-roots are in the employee's own HOME; custom telemetry roots do not change
+roots are in the user's own HOME; custom telemetry roots do not change
 the native CLI allowlist. No hosted Devin discovery is done locally.
 
 ## Uninstall

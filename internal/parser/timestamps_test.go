@@ -9,8 +9,8 @@ import (
 )
 
 // epoch is the sentinel every one of these tests exists to keep out of
-// the event stream: 1,404,607 of 13.4M prod events were pinned to it on
-// 2026-09-24 (grok 1,353,965 / claude 54,302 / codex 6,487).
+// the event stream: 1,404,607 of 13.4M events in one real dataset were
+// pinned to it (grok 1,353,965 / claude 54,302 / codex 6,487).
 var epoch = time.Unix(0, 0).UTC()
 
 // -----------------------------------------------------------------------

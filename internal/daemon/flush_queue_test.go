@@ -120,7 +120,7 @@ func makeEnvelope(source, path string, inode uint64, fileSize, endOffset int64, 
 
 // TestFlushQueue_PushDoesNotShipImmediately verifies the queue
 // buffers events instead of firing one HTTP request per Push. This
-// is the core NEURA-652 invariant: a subagent storm pushing five
+// is the core batching invariant: a subagent storm pushing five
 // times in quick succession produces ONE outbound request on the
 // next ticker tick, not five.
 func TestFlushQueue_PushDoesNotShipImmediately(t *testing.T) {
@@ -243,7 +243,7 @@ func TestFlushQueue_FailedUploadRetainsEvents(t *testing.T) {
 
 	// First flush: network errors persistently → envelopes stay
 	// buffered, on-disk state is untouched. Use a short deadline so
-	// the post-NEURA-652 Flush loop (which now keeps retrying past
+	// the Flush loop (which keeps retrying past
 	// individual errors) returns promptly instead of spinning forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	err := q.Flush(ctx)
@@ -446,17 +446,17 @@ func TestFlushQueue_DoesNotRegressFileOffset(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// NEURA-652 review-feedback regression tests
+// Buffer-cap regression tests
 // -----------------------------------------------------------------------
 
 // TestFlushQueue_DropsWhenEventCountCapReached locks in the
-// MaxBufferedEvents all-or-nothing contract (NEURA-655): a Push that
+// MaxBufferedEvents all-or-nothing contract: a Push that
 // would only partially fit under the cap is dropped ENTIRELY, not
 // fractionally appended. The file's on-disk SyncedOffset is untouched
 // — the watcher re-parses on next tick. A subsequent Push that fits
 // entirely under the (still-available) headroom succeeds.
 //
-// Pre-NEURA-655 the queue dropped a SUBSET of the partial Push while
+// Previously the queue dropped a SUBSET of the partial Push while
 // keeping the rest. Since shipRange stamps the same EndOffset across
 // every envelope in one Push, shipping the surviving subset advanced
 // state.SyncedOffset past the dropped envelopes' bytes — losing them.
@@ -506,7 +506,7 @@ func TestFlushQueue_DropsWhenEventCountCapReached(t *testing.T) {
 }
 
 // TestFlushQueue_DropsWhenByteCapReached locks in the
-// MaxBufferedBytes all-or-nothing contract (NEURA-655). Pathological
+// MaxBufferedBytes all-or-nothing contract. Pathological
 // large payloads (a 10 MiB tool_result) blow past a byte budget faster
 // than the event-count budget; both caps must drop the whole incoming
 // Push atomically, not a subset of envelopes.
@@ -553,7 +553,7 @@ func TestFlushQueue_DropsWhenByteCapReached(t *testing.T) {
 }
 
 // TestFlushQueue_AllOrNothingPreservesFileOffsetCorrectness is the
-// core NEURA-655 safety test. It proves that when an incoming Push is
+// core all-or-nothing safety test. It proves that when an incoming Push is
 // dropped because the buffer is full, the file's on-disk SyncedOffset
 // is NOT advanced past the dropped envelopes' byte range.
 //
@@ -565,7 +565,7 @@ func TestFlushQueue_DropsWhenByteCapReached(t *testing.T) {
 // After draining we should see SyncedOffset=100 (A's bytes shipped) and
 // NOT 200 (B's bytes never shipped, must be re-parseable on next tick).
 //
-// Pre-NEURA-655 the buggy per-envelope drop loop could partially append
+// Previously the buggy per-envelope drop loop could partially append
 // Push B, ship a subset, and write SyncedOffset=200 — silently losing
 // the dropped envelopes' bytes from [100, 200].
 func TestFlushQueue_AllOrNothingPreservesFileOffsetCorrectness(t *testing.T) {
@@ -763,7 +763,7 @@ func TestFlushQueue_PushWaitBlocksUntilSpace(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Stall detection (2026-09-24 devbox-1 incident)
+// Stall detection
 // ---------------------------------------------------------------------------
 
 // healthSnapshot is the decoded shape of health.json, narrowed to the
@@ -801,7 +801,7 @@ func newHealthQueue(t *testing.T, cfg flushQueueConfig, sink batchSink, store st
 // TestFlushQueue_HealthReportsStalledWhenNothingShips is the core
 // regression test for the incident: the daemon wedged with a full
 // buffer, never attempted another upload, and therefore left
-// flush_failures at 0 and status at "ok" for 19 days. A queue holding
+// flush_failures at 0 and status at "ok" for weeks. A queue holding
 // events with no successful flush inside the stall window must report
 // "stalled" with an explanatory last_error EVEN when no upload has ever
 // failed.

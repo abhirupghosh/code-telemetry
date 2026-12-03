@@ -38,10 +38,9 @@ fi
 [[ -x "$release/venv/bin/neura" ]] || die 'managed CLI installation is incomplete'
 
 # The daemon is sized for the version-two native-session transport
-# (neura #444: disk-staged capture, encrypted presigned object
-# uploads). Import names only: nothing is captured, read or sent.
+# (disk-staged capture, encrypted presigned object uploads). Import names only: nothing is captured, read or sent.
 "$release/venv/bin/python" -I -c 'from neura.sessions.capture import SpooledSnapshot, capture_spooled; from neura.sessions.envelope import encrypt_stream' 2>/dev/null \
-  || die 'approved bundle predates the version-two native-session transport (neura #444); request a current Neura CLI release'
+  || die 'approved bundle predates the version-two native-session transport; use a current Neura CLI release'
 
 # The version-two CLI uploads only through /v2 routes, so the server must be
 # deployed first. Unauthenticated, side-effect-free probe: a GET on the
@@ -49,7 +48,7 @@ fi
 # token is read or sent. Fails closed before the new CLI is activated.
 config_path="${CODE_TELEMETRY_CONFIG:-$HOME/.config/code-telemetry/config.json}"
 env_path="$HOME/.config/code-telemetry/env"
-"$release/venv/bin/python" -I - "$config_path" "$env_path" <<'PY' || die 'Neura server compatibility check failed; deploy the version-two native-session server (neura #444) before this CLI'
+"$release/venv/bin/python" -I - "$config_path" "$env_path" <<'PY' || die 'Neura server compatibility check failed; deploy the version-two native-session server before this CLI'
 import ipaddress
 import json
 import os

@@ -9,7 +9,7 @@
 //     a 404 from an older backend maps to cwdresolver.EndpointNotFoundError
 //     and the resolver degrades to local-only)
 //   - POST /api/telemetry/commits           — UploadCommits (git_commit
-//     records from the agent-skills post-commit hook; see internal/commitlog)
+//     records from a git post-commit hook; see internal/commitlog)
 //
 // The conductor reader's endpoint is NOT yet implemented server-side:
 // UploadConductorSessionMeta intentionally returns EndpointNotFoundError
@@ -654,7 +654,7 @@ func (c *Client) UploadCommits(ctx context.Context, commits []commitlog.Commit) 
 
 // UploadConductorSessionMeta is a graceful-degrade stub: the
 // /api/telemetry/conductor-session-meta endpoint is not yet implemented
-// server-side (NEURA-647 follow-up). Returning EndpointNotFoundError lets the
+// server-side. Returning EndpointNotFoundError lets the
 // conductor reader degrade to local-only without code changes.
 func (c *Client) UploadConductorSessionMeta(ctx context.Context, entry conductor.ConductorSessionMeta, idempotencyKey string) error {
 	return conductor.EndpointNotFoundError{URL: c.baseURL + "/api/telemetry/conductor-session-meta"}

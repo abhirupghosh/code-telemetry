@@ -8,8 +8,7 @@ Wants=network-online.target
 #
 # These are UNIT-scoped directives (systemd.unit(5)), not [Service] ones.
 # Under [Service], systemd 255 logs "Unknown key name 'StartLimitIntervalSec'
-# in section 'Service', ignoring" and drops the limit on the floor — which is
-# how this unit ran for months with no effective rate limit at all.
+# in section 'Service', ignoring" and silently drops the limit.
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
@@ -35,16 +34,15 @@ RestartSec=10s
 # are folded in). When the app-level cap sits ABOVE MemoryHigh= the kernel
 # starts throttling the process before the daemon ever sheds — the drain
 # goroutine stalls, the queue never empties, and the daemon goes silent with
-# flush_failures=0 and status="ok". That is exactly what happened on
-# devbox-1 (2026-09-24): silent for 19 days under the old 200M ceiling.
+# flush_failures=0 and status="ok", which can go unnoticed for weeks (an
+# earlier 200M ceiling did exactly this).
 # The daemon's share is GOMEMLIMIT (400 MiB) plus 112 MiB of non-heap RSS,
 # i.e. the previous 512M ceiling.
 #
-# CLI child: the version-two native-session transport (neura #444)
-# raised the CLI caps to 64 MiB per artifact and 512 MiB per snapshot. Bytes
+# CLI child: the version-two native-session transport raised the CLI caps to 64 MiB per artifact and 512 MiB per snapshot. Bytes
 # are staged on disk and streamed to object storage, but capture still reads
-# and JSON-parses one whole artifact. Measured with the #444 CLI on synthetic
-# 62 MiB Claude/Codex sessions (2026-10-10): 300-530 MiB peak RSS. The CLI
+# and JSON-parses one whole artifact. Measured with the version-two CLI on
+# synthetic 62 MiB Claude/Codex sessions: 300-530 MiB peak RSS. The CLI
 # budget is 640 MiB. Under the old 512M/768M ceilings one near-cap session
 # would push the shared cgroup over MemoryHigh and throttle the daemon too
 # (the silent wedge above), or over MemoryMax, where the default
@@ -68,8 +66,8 @@ OOMPolicy=continue
 # Go soft memory limit, strictly below the daemon's 512 MiB share.
 #
 # Without it the Go GC only paces on GOGC=100 (the heap may grow to 2x the
-# live set) and never looks at the cgroup. On 2026-09-24 a host with 12.6k
-# transcripts (including 310 MB Codex rollouts) reached 612 MB RSS against
+# live set) and never looks at the cgroup. A host with 12.6k transcripts
+# (including 310 MB Codex rollouts) reached 612 MB RSS against
 # MemoryHigh=512M even though the flush buffer is capped at 64 MiB. The
 # allocation was transient garbage from the cwdresolver backfill walk. The
 # kernel throttled the whole process, 24 goroutines sat in "GC assist wait",
@@ -104,7 +102,7 @@ EnvironmentFile=-%h/.config/code-telemetry/env
 # We used to rely on `ProtectHome=read-only` + `ReadWritePaths=` to punch holes
 # for the daemon's state and cache dirs. On systemd < 247 that combination is
 # unreliable: ReadWritePaths= didn't always re-mount sub-paths rw under a
-# read-only home, and first-boot would fail with EROFS on some Neura laptops.
+# read-only home, and first boot could fail with EROFS.
 #
 # Instead we mount a tmpfs over /home (so nothing under $HOME is visible by
 # default) and explicitly bind-mount the few paths the daemon needs. This is
@@ -161,7 +159,7 @@ InaccessiblePaths=-%h/.netrc -%h/.git-credentials -%h/.pgpass
 
 # Network: the unit sets no IPAddressDeny=/RestrictAddressFamilies=, so the
 # CLI child can reach the Neura API and the presigned object-storage host
-# (Cloudflare R2) over HTTPS with no relaxation. The CLI ignores proxy
+# configured on the Neura server over HTTPS with no relaxation. The CLI ignores proxy
 # environment for both. A drop-in that adds address or host restrictions
 # must allow outbound 443 to that host, or every upload fails.
 

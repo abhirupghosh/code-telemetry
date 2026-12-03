@@ -8,9 +8,8 @@ import (
 
 // nativeCLIPeakBytes is the memory budget for the supervised
 // `neura sessions sync --watch` child, which shares the unit's cgroup with
-// the daemon. Measured with the neura #444 (version-two transport)
-// CLI capturing synthetic 62 MiB Claude/Codex sessions: 300-530 MiB peak RSS,
-// because capture still reads and JSON-parses one whole artifact (up to
+// the daemon. Measured with the version-two transport CLI capturing
+// synthetic 62 MiB Claude/Codex sessions: 300-530 MiB peak RSS, because capture still reads and JSON-parses one whole artifact (up to
 // 64 MiB). 640 MiB leaves margin for upload-time revalidation and httpx.
 // Re-measure if the CLI's per-artifact cap (64 MiB) changes.
 const nativeCLIPeakBytes = 640 << 20

@@ -7,17 +7,17 @@ this daemon. Enrichment flags do not gate native shipping.
 
 ## Deployment prerequisites
 
-- macOS or Linux; personal Neura token belonging to a verified active
-  employee. Shared/service tokens are not permitted by the session service.
+- macOS or Linux; a personal Neura API token for the user whose sessions
+  are shipped. Shared/service tokens are not permitted by the session service.
 - A Neura server with the **version-two** native-session routes
-  (`/api/employee/sessions/v2/...`, neura #444), object storage and
-  encryption configured by the release owner. **Deploy the server before the
+  (`/api/employee/sessions/v2/...`), with object storage and encryption
+  configured on the Neura server. **Deploy the server before the
   CLI.** The version-two CLI uploads only through `/v2`, so against an older
   server every upload fails. `scripts/install-neura-cli.sh` checks this before
   activating a CLI: an unauthenticated `GET` on the POST-only
   `/api/employee/sessions/v2/uploads` route must answer `405` (a server
-  without the route answers `404`). Before rollout the release owner also
-  confirms the API **and** worker `/health` bodies report
+  without the route answers `404`). Before rollout, also confirm that the
+  API **and** worker `/health` bodies report
   `components.native_sessions.status: "ok"`; `degraded` (for example
   `session_state_key_missing` or `object_storage_unconfigured`) means
   native uploads cannot complete, and the watcher reports
@@ -31,34 +31,34 @@ this daemon. Enrichment flags do not gate native shipping.
   non-production server, export `CODE_TELEMETRY_NEURA_URL` so the check
   probes the server you will enroll with (the CLI is installed before the
   interactive URL prompt).
-- An approved platform-compatible CLI bundle: `requirements.lock` with
+- A platform-compatible Neura CLI bundle: `requirements.lock` with
   exact versions and SHA256 hashes for **every** wheel dependency, and
   `wheels/` containing those wheels, including the package with the `neura`
   entry point. The package must implement `sessions sync --watch`, the
   counter protocol below and the version-two transport (the installer
   refuses a bundle without `neura.sessions.capture.SpooledSnapshot` and
   `neura.sessions.envelope`; it only imports them, nothing is captured).
-  The #444 lock includes `zstandard` (a compiled extension, used to read
+  The version-two lock includes `zstandard` (a compiled extension, used to read
   Codex's compressed rollouts), so the wheelhouse needs the
   platform-specific `zstandard` wheel for every target OS/architecture;
   the installer never builds from source, and a bundle without it fails
   the import check above.
-  Neura owns the package and the release artifact.
-- Independently approved `NEURA_CLI_LOCK_SHA256` for that lock file. Do not
-  trust a digest merely supplied by the same untrusted download.
-- Approved uv 0.12.23 executable. The installer installs/verifies a uv-managed
+  The package and release artifact come from the Neura project.
+- An independently obtained `NEURA_CLI_LOCK_SHA256` for that lock file. Do
+  not trust a digest merely supplied by the same untrusted download.
+- uv 0.12.23 executable. The installer installs/verifies a uv-managed
   Python 3.12.12 interpreter in its own managed directory; no system Python
   is assumed. Interpreter download needs network access. Package installation
   is offline, wheel-only and hash-required; no source builds or PyPI fallback.
 - At least 1 GiB free on the filesystem holding the daemon state directory
   (see "Disk" below). The installer warns when there is less.
 - Direct outbound HTTPS from the CLI to the Neura API origin **and** to the
-  presigned object-storage host (Cloudflare R2). The CLI ignores proxy
+  presigned object-storage host configured on the Neura server. The CLI ignores proxy
   environment for both, so a network that only allows traffic through a
   proxy cannot ship native sessions.
-- Existing secure personal service enrollment. This installer never stores
-  a new token. Infisical remains the secret source; retain the enrolled service
-  integration. Legacy config/env files remain readable for compatibility.
+- An existing personal service enrollment. This installer never stores a
+  new token; supply it from your own secret manager or an existing local
+  enrollment. Legacy config/env files remain readable for compatibility.
 
 Install the CLI alone (does not start a daemon):
 
@@ -91,7 +91,7 @@ error codes intentionally omit child error bytes.
 
 ## Transport and limits
 
-The version-two transport (neura #444) replaced inline base64 JSON
+The version-two transport replaced inline base64 JSON
 uploads. Per snapshot the CLI:
 
 1. captures the stable native file set into a private (0700) staging
@@ -141,7 +141,7 @@ logs `disk_check_failed`.
 ### Memory
 
 Capture still reads and JSON-parses one whole artifact. Measured with the
-#444 CLI on synthetic 62 MiB Claude/Codex sessions, the child peaked at
+version-two CLI on synthetic 62 MiB Claude/Codex sessions, the child peaked at
 300-530 MiB RSS. Under systemd the child shares the unit's memory cgroup,
 so the unit budgets 512 MiB for the daemon plus 640 MiB for the child
 (`MemoryHigh=1152M`, `MemoryMax=1536M`). The daemon raises the child's
@@ -190,7 +190,7 @@ daemon log.
 
 In watch mode the CLI prints only the counters, never per-session codes, so
 the daemon cannot tell omission causes apart; `omissions` means "some
-sessions were skipped" and nothing more. With #444:
+sessions were skipped" and nothing more. With the version-two CLI:
 
 - `secret_detected` no longer occurs. Native content is **not**
   secret-scanned (see "Coverage and safety limits"), so sessions that used
@@ -199,8 +199,7 @@ sessions were skipped" and nothing more. With #444:
   version, a session over the limits above, missing native dependencies,
   unstable or dirty capture, unsafe paths and Git failures other than "no
   repository" (for example a repository without an `origin` remote).
-- Per the founder decisions recorded in neura #444, three former
-  omission causes now upload instead. A session whose recorded working
+- Three former omission causes now upload instead. A session whose recorded working
   directory no longer exists, is not inside a Git work tree, or is a
   repository with no commit uploads with `workspace: none` and is labeled
   `NO REPOSITORY STATE` everywhere a recipient sees it; it continues in an
@@ -215,7 +214,7 @@ sessions were skipped" and nothing more. With #444:
   `sessions pull`/`continue`; the watcher never imports or launches
   anything. None of this changes the daemon: it still only counts.
 - Codex compresses a rollout it has not touched for seven days to
-  `rollout-*.jsonl.zst` and deletes the plain file. The #444 CLI captures
+  `rollout-*.jsonl.zst` and deletes the plain file. The version-two CLI captures
   those as well, streaming the decompressed JSONL under the canonical
   `.jsonl` path (same snapshot identity as the uncompressed rollout), with
   hard output caps: a corrupt, truncated or zip-bomb-shaped file is an
@@ -228,7 +227,7 @@ sessions were skipped" and nothing more. With #444:
   budget above is unchanged.
 - `transport_upgrade_required` is a server answer to a **version-one** CLI
   pulling a snapshot stored with the version-two transport. The daemon's
-  watcher never pulls, so it never sees it; it means an employee should
+  watcher never pulls, so it never sees it; it means the user should
   upgrade the CLI they use for `sessions pull`/`continue`.
 - An older server without the `/v2` routes makes every upload fail
   (`shipping_failed`). The installer's server check exists to prevent that.
@@ -264,8 +263,6 @@ malformed objects and other output are ignored. Only these numeric counters
 are retained; additional fields/native data/error details are never retained.
 The CLI reports once per poll. Polls that upload large snapshots can take
 much longer than two minutes; see the freshness rules above.
-The CLI worker agreed to this protocol; integrated verification remains the
-parent's responsibility.
 
 ## Coverage and safety limits
 
@@ -284,11 +281,10 @@ continued. The CLI owns stable snapshot capture, exact Git binding,
 payload/file limits, rejection of unsafe config (hooks, MCP servers,
 execution policy, environment), identity checks and upload auditing.
 
-**No content secret scanning.** Per the founder decision recorded in
-neura #444, native session content is no longer scanned for
+**No content secret scanning.** Native session content is not scanned for
 secrets: nothing is dropped or redacted for looking like a credential.
 Protection is client-side encryption before upload, encryption at rest,
-verified-employee authorization and audited pulls. Credential and auth
+per-user token authorization and audited pulls. Credential and auth
 **files** are still excluded **by path**: the CLI only reads its provider
 path allowlist (auth/credential stores are never on it), and the systemd
 unit's `InaccessiblePaths=` hides `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`,
@@ -303,7 +299,7 @@ All upstream `InaccessiblePaths=` credential exclusions remain in force;
 only daemon state/cache are writable under HOME. The CLI's staging spool is
 inside the existing state bind, so the version-two transport added no
 writable path, no network permission and no credential exposure. Git metadata outside HOME
-requires an approved read-only `BindReadOnlyPaths=` drop-in; without it such a
+requires a read-only `BindReadOnlyPaths=` drop-in; without it such a
 session uploads labeled `NO REPOSITORY STATE` instead of with its exact
 commit. Never unhide credential stores or disable the sandbox to make a Git
 binding succeed. Native
@@ -314,8 +310,8 @@ forwarded as arbitrary native CLI roots.
 ### Relocated native stores in systemd
 
 Eligible relocated stores under HOME are already covered by its read-only
-bind, unless hidden by the credential exclusions. Use an approved deployment
-drop-in to set selectors and, when needed, add an explicit **read-only** mount.
+bind, unless hidden by the credential exclusions. Use a systemd drop-in to
+set selectors and, when needed, add an explicit **read-only** mount.
 For example,
 `~/.config/systemd/user/code-telemetry.service.d/native-roots.conf` can contain:
 
@@ -327,21 +323,19 @@ Environment=GROK_HOME=%h/native/grok
 BindReadOnlyPaths=%h/native/claude %h/native/codex %h/native/grok
 ```
 
-Use the actual existing, nonsymlink store paths under the employee's HOME,
+Use the actual existing, nonsymlink store paths under the user's HOME,
 and include only the providers being relocated. If selectors already come
-from approved service enrollment, the drop-in only needs the corresponding
+from the service enrollment env file, the drop-in only needs the corresponding
 `BindReadOnlyPaths=` entries. These entries add to the unit's existing
 read-only binds; do not reset them, remove credential exclusions, add writable
 native store mounts or disable the sandbox. Git workspace/linked-worktree
 metadata outside HOME still needs its own explicit read-only entries.
-Apply and reload/restart the service only through the approved deployment
-process. The shipped unit's sandbox remains unchanged.
+Run `systemctl --user daemon-reload` and restart the service after adding
+the drop-in. The shipped unit's sandbox remains unchanged.
 
 Devin hosted continuation is not discovered by this local watcher. Its
 explicit SAME-HOSTED-SESSION continuation needs the recipient-authorized
 hosted path in Neura. This daemon never invokes provider resume commands,
 modifies provider homes, or overwrites recipient checkouts.
 
-Installing/upgrading an actual employee agent restarts its service. Do that
-only through the approved deployment process; this implementation work did
-not run installation, restart employee services or read production sessions.
+Installing or upgrading restarts the user's service.

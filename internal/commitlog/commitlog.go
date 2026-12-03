@@ -1,8 +1,8 @@
-// Package commitlog tails the agent-skills post-commit log
+// Package commitlog tails the git post-commit log
 // (~/.neura/commit-log.jsonl) and ships each commit to Neura's
 // POST /api/telemetry/commits.
 //
-// The global git hook (agent-skills hooks/git/agent-attribution.sh) appends
+// A global git post-commit hook (installed separately) appends
 // one JSON line per commit:
 //
 //	{"event":"git_commit","v":1,"sha":"...","repo_remote_url":"...",

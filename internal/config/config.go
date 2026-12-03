@@ -29,7 +29,7 @@ type Config struct {
 	// residency (and shutdown drain time) at the cost of more outbound
 	// requests; larger values pack more events per request and tame the
 	// rate limiter during catchup / subagent storms. 2s is the
-	// NEURA-652 default — empirically the sweet spot for a single laptop's
+	// default, empirically the sweet spot for a single laptop's
 	// catchup against Neura's ~10 req/s/user limit.
 	FlushInterval  time.Duration `json:"-"`
 	FlushIntervalS int           `json:"flush_interval_seconds"`
@@ -70,7 +70,7 @@ type Config struct {
 
 	Conductor ConductorConfig `json:"conductor"`
 
-	// CommitLog tails the agent-skills post-commit log and ships commits to
+	// CommitLog tails the git post-commit log and ships commits to
 	// POST /api/telemetry/commits (internal/commitlog).
 	CommitLog CommitLogConfig `json:"commit_log"`
 
@@ -254,8 +254,8 @@ func defaults() *Config {
 			Enabled:     true,
 			PollMinutes: 15,
 			// UploadEnabled stays false by default until the
-			// /api/telemetry/conductor-session-meta endpoint lands
-			// on Neura (NEURA-647 followup). Reader still runs and
+			// /api/telemetry/conductor-session-meta endpoint exists
+			// on the Neura server. Reader still runs and
 			// surfaces local state; just doesn't ship.
 			UploadEnabled:       false,
 			IncludeAttachments:  true,

@@ -63,14 +63,14 @@ func (t *Tailer) stateKey() string {
 	return filepath.Clean(t.cfg.DBPath) + "::" + t.cfg.Table
 }
 
-// Sync is a no-op pending NEURA-648.
+// Sync is currently a no-op.
 //
 // The previous chunk-byte endpoint (POST /api/telemetry/claude-codex)
 // is gone. Projecting the Codex SQLite “logs“ row schema onto Neura's
-// 12 canonical event types is its own ticket (NEURA-648). Until then we
+// 12 canonical event types is not implemented yet. Until then we
 // MUST NOT advance the per-tailer high-watermark in state.json — doing
-// so would silently skip every row written between this PR merging and
-// NEURA-648 shipping, with no recovery path short of editing state.json
+// so would silently skip every row written before that mapping ships,
+// with no recovery path short of editing state.json
 // by hand. We also MUST NOT return a non-zero "shipped" count: the
 // caller logs “"sql rows shipped" rows=N“ and an inflated number
 // makes the operator believe data reached Neura when it didn't.

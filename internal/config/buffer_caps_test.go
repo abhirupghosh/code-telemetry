@@ -88,11 +88,11 @@ func TestConfig_BufferCaps_EnvOverridesFile(t *testing.T) {
 	}
 }
 
-// TestBufferCapFitsUnderUnitMemoryHigh is the regression guard for the
-// 2026-09-24 devbox-1 incident: the app-level backlog ceiling used
-// to sit ABOVE the systemd unit's MemoryHigh=, so the kernel throttled
-// the daemon before its own shed-and-re-parse path ever ran and the
-// process went silent for 19 days.
+// TestBufferCapFitsUnderUnitMemoryHigh is the regression guard for a
+// past failure: the app-level backlog ceiling used to sit ABOVE the
+// systemd unit's MemoryHigh=, so the kernel throttled the daemon before
+// its own shed-and-re-parse path ever ran and the process went silent
+// for weeks.
 //
 // The default cap must leave room for the multiplier documented on
 // DefaultMaxBufferedBytes (real retained size is larger than the

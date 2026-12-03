@@ -6,7 +6,7 @@
 #   ./scripts/install.sh                  # interactive: prompts for config
 #   ./scripts/install.sh --non-interactive  # bootstrap mode: defaults, no prompts
 #
-# Requires NEURA_CLI_BUNDLE and NEURA_CLI_LOCK_SHA256 from the approved Neura
+# Requires NEURA_CLI_BUNDLE and NEURA_CLI_LOCK_SHA256 for a Neura CLI
 # release. Native-session shipping is mandatory, not an upload opt-in.
 # Preserve existing personal enrollment; this script never saves new secrets.
 set -euo pipefail
@@ -174,7 +174,7 @@ fi
 
 if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?CODE_TELEMETRY_API_KEY=[^#[:space:]]+' "$ENV_PATH" 2>/dev/null \
   && ! grep -Eq '"api_key"[[:space:]]*:[[:space:]]*"[^"[:space:]]+' "$CFG_PATH"; then
-  die 'No persisted enrollment found. Configure your existing per-user secure service enrollment (Infisical); no credentials were saved and service was not enabled.'
+  die 'No persisted enrollment found. Set CODE_TELEMETRY_API_KEY in ~/.config/code-telemetry/env or api_key in config.json; no credentials were saved and service was not enabled.'
 fi
 
 # ---------------------------------------------------------------------------

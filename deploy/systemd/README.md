@@ -16,7 +16,7 @@ NEURA_CLI_BUNDLE=/absolute/path/to/approved/bundle \
 NEURA_CLI_LOCK_SHA256=<approved-lock-sha256> ./scripts/install.sh
 
 # Or by hand:
-# First install the approved CLI bundle and complete personal service enrollment.
+# First install the Neura CLI bundle and complete personal service enrollment.
 mkdir -p ~/.config/systemd/user
 cp deploy/systemd/code-telemetry.service ~/.config/systemd/user/
 systemctl --user daemon-reload
@@ -95,8 +95,8 @@ Two ceilings govern the daemon's memory, and they have to be read together:
 **The app-level cap must sit comfortably below `MemoryHigh`.** If it doesn't,
 the kernel starts throttling before the daemon ever sheds: the drain goroutine
 stalls, the buffer never empties, and the process parks in `futex_wait` with
-`flush_failures: 0` and `status: "ok"` in `health.json`. That is the
-2026-09-24 devbox-1 failure — silent for 19 days.
+`flush_failures: 0` and `status: "ok"` in `health.json`, which can go
+unnoticed for weeks.
 
 The daemon's share of the shipped ceiling is `GOMEMLIMIT=400MiB` plus
 112 MiB of non-heap RSS (the former 512M ceiling), roughly 2x headroom over
@@ -106,7 +106,7 @@ its projected peak RSS. The arithmetic is documented on
 and fails the build if the two ever drift apart again.
 
 The Neura CLI child adds its own budget. With the version-two transport
-(neura #444: 64 MiB per artifact, 512 MiB per snapshot) its bytes
+(64 MiB per artifact, 512 MiB per snapshot) its bytes
 are staged on disk, but capture still JSON-parses one whole artifact: on
 synthetic 62 MiB sessions it peaked at 300-530 MiB RSS. The unit budgets
 640 MiB for it, so `MemoryHigh=1152M`;
@@ -144,8 +144,8 @@ even when there is nothing to ship. Read it like this:
 ## Sandboxing model
 
 We used to use `ProtectHome=read-only` and rely on `ReadWritePaths=` to punch
-holes for the state and cache dirs. That combination is flaky on systemd < 247
-— first-boot fails with `EROFS` on some laptops because `ReadWritePaths=`
+holes for the state and cache dirs. That combination is flaky on systemd < 247:
+first boot can fail with `EROFS` because `ReadWritePaths=`
 doesn't always re-mount sub-paths rw under a read-only `$HOME`.
 
 The current approach: mount a tmpfs over `/home` (so nothing under `$HOME` is
@@ -174,7 +174,7 @@ ReadWritePaths=%t
 - `%h` — whole-HOME read-only view for physical Git-context and native bindings.
   All unit `InaccessiblePaths=` credential exclusions still apply. The `-`
   prefix makes absent provider paths optional. Git metadata outside HOME
-  needs an approved **read-only** drop-in. Without one, a repository the
+  needs a **read-only** drop-in. Without one, a repository the
   sandbox hides looks like a missing directory to the CLI, so the session
   uploads labeled `NO REPOSITORY STATE` (no Git binding, never a fabricated
   commit) rather than with its exact commit. Never remove credential exclusions.
@@ -190,7 +190,7 @@ ReadWritePaths=%t
 The version-two native transport needed **no** sandbox relaxation: the spool
 is inside the existing state bind, and the unit has no address-family or IP
 restrictions, so the CLI already reaches the Neura API and the presigned
-object-storage host (Cloudflare R2) over HTTPS. The CLI ignores proxy
+object-storage host configured on the Neura server over HTTPS. The CLI ignores proxy
 environment for both. If a site drop-in adds `IPAddressDeny=` or
 `RestrictAddressFamilies=`, it must still allow outbound 443 to both hosts.
 
@@ -260,8 +260,8 @@ The daemon reads `~/.config/code-telemetry/config.json` (path overridable via
 `$CODE_TELEMETRY_CONFIG`, which the unit sets explicitly). Secrets like
 `CODE_TELEMETRY_API_KEY` live in `~/.config/code-telemetry/env` so the JSON
 config can stay shareable. This remains a legacy enrollment compatibility
-path, not a new secret-provisioning mechanism. New credentials belong in
-Infisical through the existing approved personal service integration; the
-installer never prompts for or saves a new API token.
+path, not a new secret-provisioning mechanism. To inject the token from a
+secret manager instead, use your own systemd drop-in or credential wrapper;
+the installer never prompts for or saves a new API token.
 
 See the top-level README for the full config schema.

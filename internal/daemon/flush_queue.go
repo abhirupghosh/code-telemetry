@@ -195,7 +195,7 @@ type flushQueue struct {
 }
 
 const (
-	// queueDefaultFlushInterval is the NEURA-652 default cadence. 2s
+	// queueDefaultFlushInterval is the default cadence. 2s
 	// keeps in-memory residency low (a daemon kill -INT loses at
 	// most ~2s of events from each currently-buffering shipRange)
 	// while batching hard enough to defang the rate limiter.
@@ -224,7 +224,7 @@ const (
 	// 12 x the 5s default = a one-minute grace window: long enough to
 	// ride out a retry storm or a slow batch, short enough that an
 	// operator polling health.json sees a wedge within a minute instead
-	// of the 19 days it took on devbox-1.
+	// of weeks later.
 	queueStallFlushMultiplier = 12
 
 	// queueDefaultStallAfter is the fallback stall window when the
@@ -664,8 +664,8 @@ func (q *flushQueue) buffered() int {
 // writeHealth snapshots the queue into health.json. It is called after
 // every drain attempt AND on every drain-loop tick, so the file's
 // updated_at doubles as a liveness heartbeat: if it stops advancing, the
-// drain goroutine itself is wedged (the devbox-1 failure mode —
-// health.json frozen for 19 days while status still read "ok").
+// drain goroutine itself is wedged (a past failure mode: health.json
+// frozen for weeks while status still read "ok").
 //
 // Status is one of:
 //

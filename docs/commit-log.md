@@ -1,8 +1,8 @@
 # Git commit log -> `/api/telemetry/commits`
 
-Source: `~/.neura/commit-log.jsonl`, written by the agent-skills global
-`post-commit` hook (`hooks/git/agent-attribution.sh`, provision.md §6). One v1
-line per commit:
+Source: `~/.neura/commit-log.jsonl`, written by a global git `post-commit`
+hook that you install separately (any hook that appends the format below
+works). One v1 line per commit:
 
 ```json
 {"event":"git_commit","v":1,"sha":"<40|64 hex>","repo_remote_url":"...","branch":"...",
@@ -10,7 +10,7 @@ line per commit:
 ```
 
 `internal/commitlog` tails it every `commit_log.poll_seconds` (default 10) and
-POSTs to Neura (abhirupghosh/neura#404):
+POSTs to Neura:
 
 ```json
 POST /api/telemetry/commits

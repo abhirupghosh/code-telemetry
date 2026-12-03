@@ -45,7 +45,7 @@ So the same daemon binary is safe to ship everywhere.
     "db_path": "",                            // default: ~/Library/.../conductor.db
     "poll_minutes": 15,                       // metadata changes slowly
     "state_path": "",                         // default: <state>/code-telemetry/conductor.json
-    "upload_enabled": true,                   // false → local-only (state still updates)
+    "upload_enabled": false,                  // default false; see "Upload status" below
     "include_attachments": true,              // cheap COUNT subquery per row
     "include_diff_comments": false            // heavier; default off
   }
@@ -64,9 +64,20 @@ Env overrides (highest precedence):
 | `CONDUCTOR_INCLUDE_ATTACHMENTS` | bool |
 | `CONDUCTOR_INCLUDE_DIFF_COMMENTS` | bool |
 
+## Upload status
+
+Upload is currently local-only. `upload_enabled` defaults to `false`, and
+even when it is set to `true` the uploader's
+`UploadConductorSessionMeta` is a stub that returns a not-found error
+without making a network request, so the reader immediately degrades to
+local-only mode (see "Graceful degrade on 404" below). The reader still
+polls and keeps its local state current. The wire format below is the
+intended contract for a future server endpoint; no data is sent today.
+
 ## Wire format
 
-`POST {neura_base_url}/api/telemetry/conductor-session-meta`
+`POST {neura_base_url}/api/telemetry/conductor-session-meta` (not yet
+implemented; see "Upload status")
 
 ### Headers
 
@@ -82,7 +93,7 @@ Env overrides (highest precedence):
 
 ```json
 {
-  "hostname": "abhirup-laptop",
+  "hostname": "dev-laptop",
   "claude_session_id": "9d4f37a2-1b8c-4a5e-9b21-3f6c0e7d2c4a",
   "session_db_id": "01J7M2K8...",
   "agent_type": "claude",
@@ -106,9 +117,9 @@ Env overrides (highest precedence):
     "creator_user_id": "user-1"
   },
   "repo": {
-    "name": "pepper",
-    "remote_url": "git@github.com:abhirupghosh/pepper.git",
-    "root_path": "/Users/dev/code/pepper",
+    "name": "example-repo",
+    "remote_url": "git@github.com:example/example-repo.git",
+    "root_path": "/Users/dev/code/example-repo",
     "default_branch": "main"
   },
   "attachment_count": 3,
@@ -144,7 +155,7 @@ Env overrides (highest precedence):
   `"0001-01-01T00:00:00Z"`.)
 - `session_messages` is **never** read by this reader. Chat content
   lives in the JSONL stream the file tailer already ships; reading it
-  here would duplicate ~190k rows on a typical Neura developer's
+  here would duplicate ~190k rows on a heavily used developer
   laptop.
 
 ## Idempotency and dedup
@@ -204,13 +215,15 @@ codex rows only.
 
 ## Operations
 
-State lives at `~/.local/state/code-telemetry/conductor.json` (Linux
-defaults; macOS uses the same `XDG_STATE_HOME` fallback). Delete the
-file to force a full re-emit on next start — backend idempotency keys
-keep it cheap.
+State lives at `~/.local/state/code-telemetry/conductor.json` (or under
+`$XDG_STATE_HOME` when set). Delete the file to force a full re-emit on
+next start; backend idempotency keys keep it cheap.
 
-Disable temporarily without a redeploy:
+To disable the reader, set `"conductor": {"enabled": false}` in
+`~/.config/code-telemetry/config.json` (or add `CONDUCTOR_ENABLED=false`
+to `~/.config/code-telemetry/env`, which the launchd wrapper sources), then
+restart the launchd agent:
 
 ```sh
-CONDUCTOR_ENABLED=false systemctl --user restart code-telemetry.service
+launchctl kickstart -k "gui/$(id -u)/ai.neura.code-telemetry"
 ```
