@@ -383,7 +383,7 @@ func TestStripUserinfo(t *testing.T) {
 		"git@github.com:o/r.git":                                   "github.com:o/r.git",
 		"deploy:tok@github.com:o/r.git":                            "github.com:o/r.git",
 		"github.com:o/r.git":                                       "github.com:o/r.git",
-		"/home/dev/code/neura-frontend":                         "/home/dev/code/neura-frontend",
+		"/home/dev/code/neura-frontend":                            "/home/dev/code/neura-frontend",
 		"../sibling.git":                                           "../sibling.git",
 		"https://github.com/o/r@v1.git":                            "https://github.com/o/r@v1.git",
 		"  https://tok@github.com/o/r.git \n":                      "https://github.com/o/r.git",
