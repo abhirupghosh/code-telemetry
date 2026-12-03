@@ -290,3 +290,7 @@ CI runs vet + tests + a release build on every push to `main` and every
 PR (`.github/workflows/ci.yml`). Tagged pushes trigger
 `.github/workflows/release.yml` which uploads a stamped binary as a
 release artifact.
+
+## License
+
+code-telemetry is licensed under the [GNU Affero General Public License v3.0](LICENSE).
