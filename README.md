@@ -3,9 +3,6 @@
 Lightweight per-laptop daemon that tails Claude Code and Codex transcript
 files and ships new bytes to Neura, which forwards them to S3.
 
-> **Internal distribution only.** No public release. Don't share artifacts
-> outside the org.
-
 ## What it does
 
 Every daemon also starts **mandatory native-session shipping** through the
