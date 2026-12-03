@@ -1,293 +1,183 @@
 # code-telemetry
 
-Lightweight per-laptop daemon that tails Claude Code and Codex transcript
-files and ships new bytes to Neura, which forwards them to S3.
+`code-telemetry` is a per-user Go daemon for Linux and macOS that watches local AI coding-agent transcripts (Claude Code, Codex, and Grok), resolves local git repository context while working directories still exist on disk, and uploads parsed events to a Neura server with byte-offset idempotency.
+
+Coding-agent transcripts are written locally and often reference ephemeral worktrees or directories that disappear after a session ends. Running `code-telemetry` in the background keeps session history, git metadata, and commit attribution synced incrementally without replaying already-acknowledged bytes across restarts or walking heavy provider cache directories.
 
 ## What it does
 
-Every daemon also starts **mandatory native-session shipping** through the
-parent-owned `neura sessions sync --watch` CLI, using its existing personal
-Neura identity. There is no per-session opt-in. This is separate from the
-existing telemetry event upload and optional enrichment toggles below.
-See [native-session shipping](docs/native-session-shipping.md) for the
-approved CLI bundle, health codes and coverage limits. A running daemon
-without a working CLI is **not** proof that native sessions are shipping.
+- **Transcript and memory shipping (`POST /api/telemetry/events`)**: tails Claude Code, Codex, and Grok JSONL transcripts, top-level prompt history files, JSON sidecar snapshots (including Grok `prompt_context.json`), generated memory markdown files, and Codex Desktop subagent spawn edges. Offsets are persisted per `(source, path, inode)` so restarts do not re-ship and file rotations or truncations reset cleanly.
+- **Git context resolution (`POST /api/telemetry/git-context`)**: extracts each session's `cwd` and tool-touched file paths, resolves the local git toplevel, remote URL, branch, commit SHA, and worktree status while the directory exists on disk, and uploads deduplicated batches. See [docs/git-context-endpoint.md](docs/git-context-endpoint.md).
+- **Git commit log shipping (`POST /api/telemetry/commits`)**: tails `~/.neura/commit-log.jsonl` (when written by a post-commit hook) and ships validated commit attribution records. See [docs/commit-log.md](docs/commit-log.md).
+- **Mandatory native-session shipping**: supervises `neura sessions sync --watch` using the same personal Neura identity, tracking its health independently from the telemetry event queue. See [docs/native-session-shipping.md](docs/native-session-shipping.md).
+- **Device heartbeat (`POST /api/telemetry/devices/register`)**: registers `(hostname, os, daemon_version)` on startup and refreshes every 5 minutes.
+- **Optional local readers**:
+  - **Conductor metadata (macOS only)**: read-only poller for Conductor.app's local SQLite database (auto-disabled on Linux or when absent; upload defaults to `false`). See [docs/conductor-reader.md](docs/conductor-reader.md).
+  - **Agent Mesh (`mesh.enabled`, off by default)**: reports live local Claude Code and T3 Code sessions (filtered by `mesh.repo_owner_allowlist`) to `/api/agent-mesh/hosts/report` and polls the host inbox.
 
-Watches `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`,
-`~/.grok/sessions/**`, the top-level prompt-history files, and
-`~/.codex/logs_2.sqlite`, then ships new bytes / rows / snapshots to
-Neura with byte-offset idempotency. Heavy provider dirs (`tool-results`,
-`terminal`, `compaction*`, `file-history`, caches) are never walked.
-Also extracts each agent's `cwd` and every file path its tool calls
-read or edit, resolves them to git context (toplevel, remote, branch,
-commit, worktree flag) **while the directory still exists on disk**,
-and uploads the resolved entries in batches to the git-context
-endpoint. See `docs/git-context-endpoint.md` for the wire contract.
+```text
+~/.claude/projects/**   \
+~/.codex/sessions/**     +--> fsnotify watcher --> parser --> flush queue --> POST /api/telemetry/events
+~/.grok/sessions/**     /         |
+~/.neura/commit-log.jsonl         +--> cwdresolver (git probe) -------------> POST /api/telemetry/git-context
+  |                               +--> commitlog tailer --------------------> POST /api/telemetry/commits
+  v
+~/.local/state/code-telemetry/    (state.json, cwd-context.json, health.json, sessions-health.json)
+neura sessions sync --watch  ---> native-spool/ (0700) --------------------> Neura native-session v2 API
+```
 
-New on-disk files from a provider go on that source's `ExtraBasenames`
-(example: Grok `prompt_context.json`). The daemon maps the JSON to a
-Neura event type and ships the object verbatim; meaning (inject vs
-read, file graph) is derived server-side.
+## Privacy and data handling
 
-Generated **memory trees** are watched as ExtraRoots / MemoryDirNames,
-not by pointing Root at the whole `~/.codex` or `~/.grok` home:
+`code-telemetry` reads local coding-agent files from your machine. Specifically:
 
-| Harness | Where | What we ship |
+### What it collects and sends
+
+| Data | Local source | Sent to |
 | --- | --- | --- |
-| Claude | `~/.claude/projects/<proj>/memory/*.md`, `~/.claude/memory/` | body ≤64KiB + project_key |
-| Codex | `~/.codex/memories/*.md`; `memories_1.sqlite` size only | no WAL |
-| Grok | `~/.grok/memory/**/*.md` | body ≤64KiB + workspace key |
+| Transcripts and history | `~/.claude/projects/**/*.jsonl`, `~/.claude/history.jsonl`, `~/.codex/sessions/**/*.jsonl`, `~/.codex/history.jsonl`, `~/.codex/session_index.jsonl`, `~/.grok/sessions/**` (plus `prompt_context.json`, `summary.json`, `state.json`, `meta.json`) | `POST /api/telemetry/events` (each JSONL line preserved as `payload` with a SHA-256 `idempotency_key`) |
+| Generated memory files | `~/.claude/projects/<project>/memory/*.md`, `~/.claude/memory/`, `~/.codex/memories/*.md`, `~/.grok/memory/**/*.md`; `~/.codex/memories_1.sqlite` (stat only, never opened, WAL ignored) | `POST /api/telemetry/events` (markdown bodies up to 64 KiB; larger files send size and SHA-256 only; SQLite store sends size/mtime only) |
+| Codex subagent links | `~/.codex/state_5.sqlite` (`thread_spawn_edges`, read-only) | `POST /api/telemetry/events` (`subagent_spawn`) |
+| Git context | Session `cwd` and tool-call file paths probed with read-only `git` commands | `POST /api/telemetry/git-context` (`root_path`, `observed_path`, `remote_url`, `branch`, `commit`, `is_worktree`, `main_repo_path`) |
+| Commit attribution | `~/.neura/commit-log.jsonl` (if present) | `POST /api/telemetry/commits` (`sha`, `remote_url`, `branch`, `cwd`, `committed_at`, `tool`, `session_id`) |
+| Device metadata | `hostname`, OS, daemon version | `POST /api/telemetry/devices/register` |
+| Native snapshots | Provider native state captured by `neura sessions sync --watch` | Configured Neura server and presigned object-storage URLs returned by it |
 
-Chat sessions join Claude memory by encoding cwd (`/` → `-`) to the
-project folder name. Index `MEMORY.md` is **loaded** on the agent path;
-topic files are **available** unless the session Read them. Synthetic
-session ids are `memory:<project_key>` so they stay out of the transcript
-list.
+### What it excludes and how it isolates access
 
-The agent-skills post-commit hook log is also tailed and shipped to
-`/api/telemetry/commits`, with offsets advanced only on acknowledgment or
-permanent rejection. See [commit-log shipping](docs/commit-log.md).
+- **Skipped provider data**: heavy and non-transcript directories (`tool-results`, `terminal`, `compaction*`, `file-history`, `backups`, `cache`, `downloads`, `plugins`, `bundled`, `node_modules`, `.git`, `memtrace`, `worktrees`, `relocations`) and files (`rewind_points.jsonl`, `prompt_history.jsonl`, `updates.jsonl`, `system_prompt.txt`, `plan.md`, `plan.json`, dotfiles, `*.lock`) are never walked or uploaded.
+- **No repository file uploads**: repository and worktree source files are never uploaded (only transcripts, memory markdown up to 64 KiB, and git metadata).
+- **Credential scrubbing and safe probing**: userinfo is stripped from git remote URLs before writing state or sending; commit-log lines whose remote URL still contains credentials are dropped; git probing refuses `/tmp`, `/var/tmp`, `/dev/shm` (and `/private/*`), world-writable directories not owned by you, and `.git` directories not owned by you. Both `git` and the supervised `neura` CLI run with allowlisted, scrubbed environments.
+- **Linux systemd sandbox**: [deploy/systemd/code-telemetry.service](deploy/systemd/code-telemetry.service) runs with `ProtectSystem=strict`, `ProtectHome=tmpfs`, a read-only home bind, explicit read-write binds for state and cache only, and `InaccessiblePaths=` hiding `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `~/.password-store`, `~/.netrc`, `~/.git-credentials`, and `~/.pgpass`.
+- **Single destination and safe logging**: outbound requests go only to your configured `neura_base_url` (and presigned upload URLs from Neura during native sync), with no third-party analytics. Transcript bodies and API tokens are never written to daemon logs. Note that transcript text itself is sent verbatim (not secret-scanned), so only connect the daemon to a Neura server you trust.
 
-## Architecture in one diagram
+## Getting started
 
-```
-+--------------------------+        +------------------------+
-| ~/.claude/projects/**    | -----> | watcher (fsnotify)     |
-| ~/.codex/sessions/**     |        |  -> daemon.shipRange   |
-| ~/.claude/history.jsonl  |        |     -> uploader.Upload |
-| ~/.codex/history.jsonl   |        |        (POST /claude-codex)
-| ~/.codex/logs_2.sqlite   | -----> | sqltailer.Sync         |
-+--------------------------+        |                        |
-                                    |  inline observer:      |
-                                    |   cwdresolver.Observe  |
-                                    |   -> git probe         |
-                                    |   -> uploader          |
-                                    |      .UploadGitContext |
-                                    |      (POST /git-context)
-                                    +------------------------+
-                                              |
-                                              v
-                                       ~/.local/state/
-                                         code-telemetry/
-                                            state.json
-                                            cwd-context.json
-```
+### Prerequisites
 
-Byte offsets are persisted per `(source, path, inode)` so restarts never
-re-ship and inode reuse never confuses the tailer. The cwd resolver
-maintains a TTL'd map of cwd → resolved-git-context and re-probes only
-when the entry expires.
+- Go 1.25 or newer (`go.mod` targets `go 1.25.0`), `git`, and `make`.
+- Linux (systemd >= 247 for the user unit) or macOS (launchd).
+- A personal Neura user API token (minted at `/api/me/api-tokens` on your Neura server; do not use a shared token).
+- For the managed service installer (`scripts/install.sh`): `uv 0.12.23`, an offline Neura CLI wheelhouse (`NEURA_CLI_BUNDLE`), its SHA-256 lock digest (`NEURA_CLI_LOCK_SHA256`), and at least 1 GiB free under `~/.local/state/code-telemetry`.
 
-## Conductor enrichment (macOS only)
-
-On Macs where [Conductor.app](https://conductor.build) is installed,
-the daemon also polls Conductor's local SQLite database for
-per-session and per-workspace metadata that the raw JSONL transcripts
-don't have — PR title, branch, manual / derived status, attachment
-counts, the authoritative repo remote URL, the session's claude
-model + permission mode + effort. One record per session whose
-`last_user_message_at` has advanced since the last poll (default 15
-minutes), shipped to `/api/telemetry/conductor-session-meta` keyed by
-`claude_session_id` (the JSONL filename, so it stitches cleanly to the
-bytes the file tailer already ships).
-
-The reader auto-disables on non-macOS hosts and when the DB isn't
-present, so the same binary ships everywhere. Chat content is never
-read from the DB — that already lives in JSONL.
-
-See [`docs/conductor-reader.md`](docs/conductor-reader.md) for the
-wire format, config knobs, idempotency model, and the
-codex-coverage diagnostic.
-
-## Install
-
-The managed install path is the bundled script + systemd `--user` (Linux)
-or launchd user agent (macOS). Before installation, obtain the approved
-Neura CLI wheelhouse and independently approved lock digest from the Neura
-release owner. Have uv 0.12.23 and your existing personal service enrollment
-available; the installer manages Python, but never creates or saves secrets.
+### Build and run directly
 
 ```sh
-git clone git@github.com:abhirupghosh/code-telemetry.git
+git clone https://github.com/abhirupghosh/code-telemetry.git
 cd code-telemetry
-NEURA_CLI_BUNDLE=/path/to/approved/bundle \
-NEURA_CLI_LOCK_SHA256=<approved-requirements.lock-sha256> ./scripts/install.sh
+make build
+./bin/code-telemetry --version
 ```
 
-The script will:
-
-1. Verify the CLI lock digest, install a pinned managed interpreter and
-   hash-checked wheels offline, and verify local `sessions sync --help`.
-   Refuse a bundle without the version-two native-session transport, and
-   refuse to activate it unless the configured Neura server already serves
-   the `/v2` session routes (unauthenticated route probe, see
-   [native-session shipping](docs/native-session-shipping.md)). Deploy the
-   server first. No provider session is launched by installation.
-2. Build/install the Go daemon to `~/.local/bin/code-telemetry`.
-3. Preserve existing configuration/enrollment. New JSON configuration is
-   mode 0600 and contains no API token. Git-context upload defaults ON;
-   its optional toggle does **not** disable mandatory native shipping.
-4. Install and start/restart the platform user service. Missing CLI package
-   or enrollment fails visibly rather than leaving a silently disabled daemon.
-
-For unattended bootstrap (e.g. CI image bake), use:
+Run in the foreground with your Neura server URL and personal API token:
 
 ```sh
-NEURA_CLI_BUNDLE=/path/to/approved/bundle \
-NEURA_CLI_LOCK_SHA256=<approved-requirements.lock-sha256> \
-  ./scripts/install.sh --non-interactive
+CODE_TELEMETRY_NEURA_URL=https://your-neura-server.example \
+CODE_TELEMETRY_API_KEY=<your-personal-token> \
+  ./bin/code-telemetry
 ```
 
-Unattended installation has the same prerequisites and mandatory shipping.
-It does not provision credentials. Secrets belong in Infisical; retain the
-existing enrolled personal-token service integration, never substitute a
-shared/service token. Legacy local enrollment is consumed for compatibility
-but this installer does not write a new credential file. If enrollment is
-missing, the service is not enabled. The parent Neura release must supply
-the bundle; this repository does not publish one.
+### Install as a managed user service (Linux and macOS)
 
-## Operate
+`scripts/install.sh` verifies the Neura CLI bundle, checks that your Neura server serves the `/v2` native-session routes, builds and installs `~/.local/bin/code-telemetry`, writes `~/.config/code-telemetry/config.json` (mode `0600`, without storing any token) if absent, and installs/restarts the systemd user unit (Linux) or LaunchAgent (macOS). Existing personal credentials must already be configured in `~/.config/code-telemetry/env` (mode `0600`) or your service environment.
 
 ```sh
-# Tail logs
-journalctl --user -u code-telemetry.service -f
-
-# Status + restart
-systemctl --user status code-telemetry.service
-systemctl --user restart code-telemetry.service
-
-# Print version + commit
-~/.local/bin/code-telemetry --version
+NEURA_CLI_BUNDLE=/path/to/neura-cli-bundle \
+NEURA_CLI_LOCK_SHA256=<requirements.lock-sha256> \
+  ./scripts/install.sh
 ```
 
-State files live under `~/.local/state/code-telemetry/`:
-
-- `state.json` — per-file `(inode, synced_offset, size, last_synced_at)`.
-- `cwd-context.json` — TTL'd cache of resolved cwd → git context.
-- `health.json` — telemetry queue pressure, failures and stall detection.
-- `sessions-health.json` — native CLI process state, safe poll counters,
-  retry delay, last-report timestamp, staged bytes and staging free space
-  (mode 0600, beside `state.json`).
-- `native-spool/`: the CLI's private staging area for one native snapshot
-  in flight (up to 512 MiB; keep 1 GiB free). Emptied by the daemon.
-
-State and health are persisted independently; a healthy telemetry queue
-does not imply healthy native shipping. Keep offset stores across upgrades
-to avoid replaying acknowledged history.
-
-## Upgrade
+Add `--non-interactive` for unattended installs or upgrades. To upgrade, pull the latest commits and re-run `./scripts/install.sh` with the matching CLI bundle; config and offset state are preserved. To remove the binary and user service:
 
 ```sh
-cd code-telemetry && git pull
-# Supply the new approved bundle/digest as at installation.
-./scripts/install.sh
+./scripts/uninstall.sh          # keeps config and state unless confirmed
+./scripts/uninstall.sh --purge  # also removes config and state without prompting
 ```
 
-The install script detects an existing install, calls the running
-binary with `--version` to log the prior version, and replaces both
-the binary and the systemd unit in place. Config and state files are
-preserved. The new unit is `daemon-reload`-ed and the service
-restarted.
-
-In `--non-interactive` mode the upgrade proceeds without prompting.
-
-## Uninstall
-
-```sh
-./scripts/uninstall.sh
-```
-
-Stops + disables the systemd unit, removes the binary, unit file, and
-(with confirmation) the config / state / cache directories.
-
-## Identity
-
-The bearer **is** the owner. `CODE_TELEMETRY_API_KEY` must be the same
-personal Neura token you use to query `/api/telemetry` (minted at
-`/api/me/api-tokens`). Neura hashes that token, looks it up in
-`user_api_tokens`, and stamps every session with that `users.id`.
-
-The shared org `API_AUTH_TOKEN` is not an identity. Do not put it in
-the daemon env.
+Platform-specific setup and sandboxing details live in [deploy/systemd/README.md](deploy/systemd/README.md) (Linux) and [docs/install-mac.md](docs/install-mac.md) (macOS).
 
 ## Configuration
 
-`~/.config/code-telemetry/config.json`:
+The daemon reads `~/.config/code-telemetry/config.json` (or `CODE_TELEMETRY_CONFIG`; respects `XDG_CONFIG_HOME`). Environment variables take precedence over JSON values.
 
-| Field                                | Default                                      | Notes                                                       |
-| ------------------------------------ | -------------------------------------------- | ----------------------------------------------------------- |
-| `neura_base_url`                     | _required_                                   | Or `CODE_TELEMETRY_NEURA_URL`.                              |
-| `api_key`                            | _required_                                   | Your personal Neura token (`CODE_TELEMETRY_API_KEY`).       |
-| `claude_root`                        | `~/.claude/projects`                         | Recursive watch root.                                       |
-| `codex_root`                         | `~/.codex/sessions`                          | Recursive watch root.                                       |
-| `codex_sqlite_path`                  | `~/.codex/logs_2.sqlite`                     | Tailed by row id.                                           |
-| `state_path`                         | `~/.local/state/code-telemetry/state.json`   | Atomic-write offset store.                                  |
-| `upload_interval_seconds`            | `5`                                          | Flush ticker cadence.                                       |
-| `max_batch_bytes`                    | `4194304` (4 MiB)                            | Hard upper bound per POST.                                  |
-| `max_buffered_bytes`                 | `67108864` (64 MiB)                          | In-memory backlog ceiling. Must stay well under the unit's `MemoryHigh=`. |
-| `max_buffered_events`                | `100000`                                     | Backlog ceiling by event count (secondary guard).           |
-| `http_timeout_seconds`               | `30`                                         | Per-request timeout.                                        |
-| `snapshot_interval_seconds`          | `86400`                                      | SQL tailer cadence.                                         |
-| `cwd_resolver.enabled`               | `true`                                       | Or `CWD_RESOLVER_ENABLED`.                                  |
-| `cwd_resolver.ttl_hours`             | `6`                                          | How long a resolved entry stays fresh.                      |
-| `cwd_resolver.backfill_minutes`      | `15`                                         | Background re-probe cadence.                                |
-| `cwd_resolver.git_timeout_seconds`   | `5`                                          | Per `git` invocation.                                       |
-| `cwd_resolver.upload_enabled`        | `true`                                       | `false` keeps local state but skips the POST.               |
-| `conductor.enabled`                  | `true`                                       | Or `CONDUCTOR_ENABLED`. Auto-off on non-macOS.              |
-| `conductor.poll_minutes`             | `15`                                         | Cadence of the SQLite read.                                 |
-| `conductor.upload_enabled`           | `true`                                       | `false` keeps state local.                                  |
-| `conductor.include_attachments`      | `true`                                       | Adds an `attachment_count` per row (cheap subquery).        |
-| `conductor.include_diff_comments`    | `false`                                      | Heavier; off by default.                                    |
-| `extra_sources.claude_history_path`  | `~/.claude/history.jsonl`                    | Set to `""` to skip; `disabled=true` skips all three.       |
-| `extra_sources.codex_history_path`   | `~/.codex/history.jsonl`                     |                                                             |
-| `extra_sources.codex_session_index_path` | `~/.codex/session_index.jsonl`           |                                                             |
+| Field | Default | Env override / notes |
+| --- | --- | --- |
+| `neura_base_url` | `https://api.neura.abhirupghosh.com` | `CODE_TELEMETRY_NEURA_URL` |
+| `api_key` | _(required)_ | `CODE_TELEMETRY_API_KEY` (personal Neura token) |
+| `claude_root` | `~/.claude/projects` | Recursive Claude Code watch root |
+| `codex_root` | `~/.codex/sessions` | Recursive Codex watch root |
+| `grok_root` | `~/.grok/sessions` | Recursive Grok watch root |
+| `codex_state_db_path` | `~/.codex/state_5.sqlite` | Read-only source for Codex `thread_spawn_edges` |
+| `state_path` | `~/.local/state/code-telemetry/state.json` | Atomic-write offset store (respects `XDG_STATE_HOME`) |
+| `hostname` | `os.Hostname()` | Reported during device registration and git-context uploads |
+| `flush_interval_seconds` | `2` | `CODE_TELEMETRY_FLUSH_INTERVAL` |
+| `upload_interval_seconds` | `5` | Git-context flush cadence and stall-window base |
+| `max_batch_bytes` | `4194304` (4 MiB) | Upper bound per event batch POST |
+| `max_buffered_bytes` | `67108864` (64 MiB) | `CODE_TELEMETRY_MAX_BUFFERED_BYTES` (keep below systemd `MemoryHigh=`) |
+| `max_buffered_events` | `100000` | `CODE_TELEMETRY_MAX_BUFFERED_EVENTS` |
+| `http_timeout_seconds` | `30` | Per-request HTTP timeout |
+| `snapshot_interval_seconds` | `86400` | Periodic SQLite reader cadence |
+| `cwd_resolver.enabled` | `true` | `CWD_RESOLVER_ENABLED` (`ttl_hours`: `6`, `backfill_minutes`: `15`, `git_timeout_seconds`: `5`) |
+| `cwd_resolver.upload_enabled` | `true` | `CWD_RESOLVER_UPLOAD_ENABLED` (`false` keeps local state only) |
+| `commit_log.enabled` | `true` | `COMMIT_LOG_ENABLED` (`path`: `~/.neura/commit-log.jsonl` via `COMMIT_LOG_PATH` / `NEURA_COMMIT_LOG`, `poll_seconds`: `10`) |
+| `conductor.enabled` | `true` | `CONDUCTOR_ENABLED` (auto-off on non-macOS; `upload_enabled` defaults to `false`) |
+| `extra_sources.*` | `~/.claude/history.jsonl`, `~/.codex/history.jsonl`, `~/.codex/session_index.jsonl` | Set any path to `""` to skip it, or `extra_sources.disabled: true` to skip all three |
+| `mesh.enabled` | `false` | Optional live-session reporter (`report_seconds`: `10`, `repo_owner_allowlist`, `state_dir`: `~/.neura/mesh`) |
 
-Environment variable overrides take precedence over the JSON file.
+Set `CODE_TELEMETRY_NEURA_CLI` to an absolute executable path to override the default managed CLI location (`~/.local/share/code-telemetry/neura-cli/bin/neura`).
 
-## Troubleshooting
+## Operating and troubleshooting
 
-**Service won't start, journal shows `neura_base_url required`.**
-The config file wasn't found or `CODE_TELEMETRY_NEURA_URL` isn't set in
-the env file. Check `systemctl --user show code-telemetry.service` for
-`Environment=` lines and that `~/.config/code-telemetry/env` exists.
-
-**`X-Telemetry-Path-Hash` mismatches across restarts.**
-This is expected — the path hash is `sha256(path)`, not a session-stable
-id. The server should dedupe by `(session_id, offset_start, offset_end)`,
-not by path hash.
-
-**git-context uploads are 404'ing.**
-The backend predates the endpoint (or the route is not deployed yet). On a
-404 from `/api/telemetry/git-context` the resolver pauses upload for an
-hour, doubling per consecutive 404 up to 24h, and keeps its backlog. No
-restart is needed once the backend lands. Contexts the server has not
-acknowledged are also re-queued from local state on every start.
-
-**State got corrupted (won't parse on startup).**
-Delete `~/.local/state/code-telemetry/state.json` and restart. The
-daemon will re-walk both source roots, but re-shipped bytes will be
-deduped on the server by their idempotency headers.
-
-**Daemon is eating CPU on a project with millions of transcripts.**
-The recursive walker is bounded by fsnotify events on steady state, but
-the cold-start catchup scan is O(files). If it's hot for more than a
-few minutes after startup, file a bug with `du -sh ~/.claude/projects
-~/.codex/sessions`.
-
-## Development
+**Linux (systemd):**
 
 ```sh
-make build         # version-stamped build to bin/
-make test          # go test ./... -race
-make vet           # go vet ./...
-make fmt           # gofmt -w .
+systemctl --user status code-telemetry.service
+systemctl --user restart code-telemetry.service
+journalctl --user -u code-telemetry.service -f
 ```
 
-CI runs vet + tests + a release build on every push to `main` and every
-PR (`.github/workflows/ci.yml`). Tagged pushes trigger
-`.github/workflows/release.yml` which uploads a stamped binary as a
-release artifact.
+**macOS (launchd):**
 
-## License
+```sh
+launchctl print "gui/$(id -u)/ai.neura.code-telemetry"
+tail -f ~/.local/state/code-telemetry/daemon.log
+```
 
-code-telemetry is licensed under the [GNU Affero General Public License v3.0](LICENSE).
+**State and health files** live under `~/.local/state/code-telemetry/`:
+
+- `state.json`: per-file `(inode, synced_offset, size, mtime_unix, last_synced_at)`.
+- `cwd-context.json`: TTL-cached map of observed paths to resolved git context.
+- `health.json`: telemetry flush queue health (`status`: `ok`, `degraded`, or `stalled`).
+- `sessions-health.json`: native CLI process state, poll counters, staged bytes, and spool free space (mode `0600`). Tracked independently from `health.json`.
+- `native-spool/`: private `0700` staging directory for native snapshots (up to 512 MiB; requires 1 GiB free).
+
+**Common issues:**
+
+- **Startup fails with `api_key required`**: set `CODE_TELEMETRY_API_KEY` in `~/.config/code-telemetry/env` (or your service environment) and confirm `~/.config/code-telemetry/config.json` is readable.
+- **`404` on `/api/telemetry/git-context` or `/api/telemetry/commits`**: expected against older Neura servers. The daemon pauses uploads for 1 hour (doubling up to 24 hours) while preserving local state/offsets, and resumes automatically once the endpoint exists.
+- **Native sync reports `disk_space_low`**: free space on the filesystem holding `~/.local/state/code-telemetry/native-spool` is under 1 GiB. Free disk space and the supervisor will restart the CLI automatically.
+- **Corrupted `state.json`**: delete `~/.local/state/code-telemetry/state.json` and restart. The daemon re-walks configured roots and the server deduplicates replayed events by `idempotency_key`.
+
+## Development and testing
+
+Run the same checks CI executes on Linux and macOS ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+
+```sh
+make fmt-check   # fails if gofmt -l . reports any file
+make vet         # go vet ./...
+make test        # go test ./... -race -count=1
+make build       # version-stamped binary at bin/code-telemetry
+```
+
+Pushing a `v*` tag triggers [.github/workflows/release.yml](.github/workflows/release.yml), which runs `make release` to cross-compile tarballs for `linux/{amd64,arm64}` and `darwin/{amd64,arm64}` along with `SHA256SUMS`.
+
+## Getting help and contributing
+
+- **Questions, bugs, and feature requests**: open an issue on [GitHub Issues](https://github.com/abhirupghosh/code-telemetry/issues).
+- **Security vulnerabilities**: do **not** open a public issue. Follow [SECURITY.md](SECURITY.md) to report privately.
+- **Contributing**: pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, Conventional Commits, and DCO sign-off requirements, and [AGENTS.md](AGENTS.md) if you are using AI coding agents. All participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Maintainer and license
+
+Maintained by Abhirup Ghosh ([@abhirupghosh](https://github.com/abhirupghosh), [abhirupghosh.com](https://abhirupghosh.com)).
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE).
